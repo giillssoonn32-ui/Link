@@ -248,7 +248,7 @@ fun SendScreen(
                                     }
                                     IconButton(
                                         onClick = {
-                                            val shareText = "ResgateLink pronto!\nEndereço: $portalUrl\nPIN: ${state.pairingPin}"
+                                            val shareText = "NexoLocal pronto!\nEndereço: $portalUrl\nPIN: ${state.pairingPin}"
                                             val intent = Intent(Intent.ACTION_SEND).apply {
                                                 type = "text/plain"
                                                 putExtra(Intent.EXTRA_TEXT, shareText)
@@ -645,6 +645,6 @@ fun SendScreen(
 
 private fun copyText(context: Context, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    cm.setPrimaryClip(ClipData.newPlainText("ResgateLink", text))
+    cm.setPrimaryClip(ClipData.newPlainText("NexoLocal", text))
     Toast.makeText(context, "Endereço e PIN copiados.", Toast.LENGTH_SHORT).show()
 }

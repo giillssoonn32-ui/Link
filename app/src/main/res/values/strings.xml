@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">ResgateLink</string>
+    <string name="app_name">NexoLocal</string>
     <string name="nav_home">Início</string>
     <string name="nav_receive">Resgatar</string>
     <string name="nav_send">Compartilhar</string>

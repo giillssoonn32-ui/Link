@@ -141,7 +141,7 @@ class TransferProtocolServer(
             when {
                 path == "/api/ping" -> {
                     val payload = JSONObject().apply {
-                        put("app", "ResgateLink")
+                        put("app", "NexoLocal")
                         put("deviceName", "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}")
                         put("fileCount", sharedFiles.size)
                         put("supportsInvite", true)
@@ -280,7 +280,7 @@ class TransferProtocolServer(
         headOnly: Boolean
     ) {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
-        val zipName = "ResgateLink_$stamp.zip"
+        val zipName = "NexoLocal_$stamp.zip"
         val headers = buildString {
             append("HTTP/1.1 200 OK\r\n")
             append("Content-Type: application/zip\r\n")
@@ -455,11 +455,11 @@ class TransferProtocolServer(
             <head>
               <meta charset="utf-8" />
               <meta name="viewport" content="width=device-width,initial-scale=1" />
-              <title>ResgateLink · Portal Local</title>
+              <title>NexoLocal · Portal Local</title>
             </head>
             <body style="margin:0;padding:24px;font-family:system-ui,-apple-system,sans-serif;background:#0D1316;color:#DEE6E9;">
               <div style="max-width:640px;margin:0 auto;">
-                <div style="font-size:12px;letter-spacing:1.4px;color:#4CDADD;font-weight:700;">RESGATELINK · REDE LOCAL</div>
+                <div style="font-size:12px;letter-spacing:1.4px;color:#4CDADD;font-weight:700;">NEXOLOCAL · REDE LOCAL</div>
                 <h1 style="margin:6px 0 4px 0;font-size:26px;">${Build.MANUFACTURER} ${Build.MODEL}</h1>
                 <p style="margin:0;color:#B8C6CA;font-size:14px;">Conexão direta pelo Wi-Fi local. Nenhum dado sai para a internet.</p>
                 $itemsHtml

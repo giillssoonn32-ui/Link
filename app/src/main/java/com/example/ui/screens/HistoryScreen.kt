@@ -356,7 +356,7 @@ private fun openSavedUri(context: Context, uriString: String, category: FileCate
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
     }
     runCatching { context.startActivity(intent) }.onFailure {
-        Toast.makeText(context, "Arquivo salvo em ResgateLink. Abra pelo Gerenciador de Arquivos.", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "Arquivo salvo em NexoLocal. Abra pelo Gerenciador de Arquivos.", Toast.LENGTH_SHORT).show()
     }
 }
 

@@ -15,7 +15,7 @@ import java.util.concurrent.ConcurrentHashMap
 class NsdHelper(context: Context) {
 
     companion object {
-        const val SERVICE_TYPE = "_resgatelink._tcp."
+        const val SERVICE_TYPE = "_nexolocal._tcp."
     }
 
     private val appContext = context.applicationContext
@@ -41,7 +41,7 @@ class NsdHelper(context: Context) {
         }
         unregisterService()
 
-        val cleanName = "ResgateLink-${deviceName.replace(Regex("[^A-Za-z0-9]"), "").take(16)}"
+        val cleanName = "NexoLocal-${deviceName.replace(Regex("[^A-Za-z0-9]"), "").take(16)}"
         val serviceInfo = NsdServiceInfo().apply {
             serviceName = cleanName
             serviceType = SERVICE_TYPE
@@ -85,7 +85,7 @@ class NsdHelper(context: Context) {
         _discoveredPeers.value = emptyList()
 
         runCatching {
-            val lock = wifiManager?.createMulticastLock("ResgateLinkNsdLock")?.apply {
+            val lock = wifiManager?.createMulticastLock("NexoLocalNsdLock")?.apply {
                 setReferenceCounted(false)
                 acquire()
             }
@@ -98,7 +98,7 @@ class NsdHelper(context: Context) {
             }
 
             override fun onServiceFound(service: NsdServiceInfo) {
-                if (!service.serviceType.contains("_resgatelink")) return
+                if (!service.serviceType.contains("_nexolocal")) return
                 if (registeredServiceName != null && service.serviceName == registeredServiceName) return
                 resolvePeer(manager, service)
             }

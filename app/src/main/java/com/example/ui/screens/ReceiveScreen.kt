@@ -556,7 +556,7 @@ fun ReceiveScreen(
 
                             SectionHeader(
                                 title = "Descoberta automática (NSD)",
-                                subtitle = if (isDiscoveringWifi) "Buscando celulares com ResgateLink..." else "Mesmo Wi-Fi ou Hotspot",
+                                subtitle = if (isDiscoveringWifi) "Buscando celulares com NexoLocal..." else "Mesmo Wi-Fi ou Hotspot",
                                 trailing = {
                                     OutlinedButton(
                                         onClick = if (isDiscoveringWifi) onStopWifiScan else onStartWifiScan,
@@ -777,7 +777,7 @@ fun ReceiveScreen(
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "Os arquivos serão salvos em Pictures, Movies ou Downloads > ResgateLink.",
+                            text = "Os arquivos serão salvos em Pictures, Movies ou Downloads > NexoLocal.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

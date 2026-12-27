@@ -825,7 +825,7 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
                 _receiverState.update {
                     it.copy(
                         selectedFileIds = emptySet(),
-                        infoMessage = "$successCount de ${targets.size} arquivo(s) salvo(s) em Fotos/Vídeos/Downloads > ResgateLink."
+                        infoMessage = "$successCount de ${targets.size} arquivo(s) salvo(s) em Fotos/Vídeos/Downloads > NexoLocal."
                     )
                 }
             } catch (_: CancellationException) {
@@ -870,7 +870,7 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
         val peerName = state.connectedPeerLabel ?: "Dispositivo remoto"
         val estimatedTotal = targetItems.sumOf { it.sizeBytes }
         val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmm", java.util.Locale.US).format(java.util.Date())
-        val prefix = if (useSelectedOnly) "ResgateLink_selecao_" else "ResgateLink_"
+        val prefix = if (useSelectedOnly) "NexoLocal_selecao_" else "NexoLocal_"
         val zipName = "$prefix$stamp.zip"
         val zipId = "zip_${stamp}_${if (useSelectedOnly) "sel" else "all"}"
 
@@ -938,7 +938,7 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
                 _receiverState.update {
                     it.copy(
                         selectedFileIds = if (useSelectedOnly) emptySet() else it.selectedFileIds,
-                        infoMessage = "Pacote ZIP (${targetItems.size} item(ns)) salvo em Downloads > ResgateLink."
+                        infoMessage = "Pacote ZIP (${targetItems.size} item(ns)) salvo em Downloads > NexoLocal."
                     )
                 }
             }.onFailure { err ->

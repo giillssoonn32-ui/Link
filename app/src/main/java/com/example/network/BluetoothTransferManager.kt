@@ -37,7 +37,7 @@ class BluetoothTransferManager(
     private val onServerEvent: (String) -> Unit
 ) {
     companion object {
-        const val SERVICE_NAME = "ResgateLinkBT"
+        const val SERVICE_NAME = "NexoLocalBT"
         val SERVICE_UUID: UUID = UUID.fromString("8e7b2e10-9f41-4c23-a3a7-52b0d891e104")
     }
 

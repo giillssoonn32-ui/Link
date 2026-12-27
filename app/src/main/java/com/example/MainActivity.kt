@@ -72,7 +72,7 @@ import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.ReceiveScreen
 import com.example.ui.screens.SendScreen
-import com.example.ui.theme.ResgateLinkTheme
+import com.example.ui.theme.NexoLocalTheme
 
 enum class AppDestination(
     val labelRes: Int,
@@ -94,8 +94,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             val vm: RecoveryViewModel = viewModel()
             val highContrast by vm.highContrastEnabled.collectAsStateWithLifecycle()
-            ResgateLinkTheme(highContrast = highContrast) {
-                ResgateLinkApp(vm = vm, highContrastEnabled = highContrast)
+            NexoLocalTheme(highContrast = highContrast) {
+                NexoLocalApp(vm = vm, highContrastEnabled = highContrast)
             }
         }
     }
@@ -103,7 +103,7 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ResgateLinkApp(
+fun NexoLocalApp(
     vm: RecoveryViewModel = viewModel(),
     highContrastEnabled: Boolean = false
 ) {

@@ -105,7 +105,7 @@ val AppShapes = Shapes(
 )
 
 @Composable
-fun ResgateLinkTheme(
+fun NexoLocalTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     highContrast: Boolean = false,
     content: @Composable () -> Unit,

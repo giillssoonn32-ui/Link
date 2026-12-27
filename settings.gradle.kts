@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "ResgateLink"
+rootProject.name = "NexoLocal"
 
 include(":app")

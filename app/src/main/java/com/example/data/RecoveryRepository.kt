@@ -205,10 +205,10 @@ class RecoveryRepository(
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val (collection, relativePath) = when (category) {
-                FileCategory.PHOTO -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_PICTURES}/ResgateLink"
-                FileCategory.VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_MOVIES}/ResgateLink"
+                FileCategory.PHOTO -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_PICTURES}/NexoLocal"
+                FileCategory.VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_MOVIES}/NexoLocal"
                 FileCategory.DOCUMENT, FileCategory.APP_LIST, FileCategory.APK ->
-                    MediaStore.Downloads.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_DOWNLOADS}/ResgateLink"
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_DOWNLOADS}/NexoLocal"
             }
 
             val values = ContentValues().apply {
@@ -244,7 +244,7 @@ class RecoveryRepository(
                 FileCategory.VIDEO -> Environment.DIRECTORY_MOVIES
                 else -> Environment.DIRECTORY_DOWNLOADS
             }
-            val dir = File(context.getExternalFilesDir(subDir), "ResgateLink").apply { mkdirs() }
+            val dir = File(context.getExternalFilesDir(subDir), "NexoLocal").apply { mkdirs() }
             val outFile = File(dir, safeName)
             var totalWritten = 0L
             FileOutputStream(outFile).use { out ->

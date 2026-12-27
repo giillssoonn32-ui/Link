@@ -295,7 +295,7 @@ fun GuideScreen(
                 StaticGuideCard(
                     icon = Icons.Outlined.Mouse,
                     title = "Mouse Bluetooth (sem cabo USB/OTG)",
-                    body = "Como a porta USB está amassada, um mouse Bluetooth já pareado permite clicar na tela mesmo com o touch quebrado, instalar o ResgateLink e iniciar o compartilhamento."
+                    body = "Como a porta USB está amassada, um mouse Bluetooth já pareado permite clicar na tela mesmo com o touch quebrado, instalar o NexoLocal e iniciar o compartilhamento."
                 )
             }
             item {
@@ -379,12 +379,12 @@ private fun computeRecommendation(t: GuideTriageState): RescueRoute {
             )
         )
         t.wirelessDebugEnabled == true && t.wifiConnected == true -> RescueRoute(
-            title = "Depuração por Wi-Fi + ResgateLink",
+            title = "Depuração por Wi-Fi + NexoLocal",
             badge = "ACESSO AVANÇADO DISPONÍVEL",
             icon = Icons.Outlined.Terminal,
             steps = listOf(
                 "Com um computador no mesmo Wi-Fi, conecte via 'adb connect <IP>:<PORTA>' para controlar ou espelhar a tela (scrcpy).",
-                "Pelo espelhamento, instale ou abra o ResgateLink no modo Compartilhar.",
+                "Pelo espelhamento, instale ou abra o NexoLocal no modo Compartilhar.",
                 "No celular principal, use a aba Resgatar para baixar fotos, vídeos e a lista de aplicativos."
             )
         )
@@ -394,7 +394,7 @@ private fun computeRecommendation(t: GuideTriageState): RescueRoute {
             icon = Icons.Outlined.Mouse,
             steps = listOf(
                 "Conecte um mouse Bluetooth ao celular secundário (funciona sem usar a porta USB amassada).",
-                "Com o cursor na tela, ative o Wi-Fi e abra o ResgateLink no modo Compartilhar.",
+                "Com o cursor na tela, ative o Wi-Fi e abra o NexoLocal no modo Compartilhar.",
                 "Selecione Fotos/Vídeos/Arquivos e gere a lista de apps.",
                 "No celular principal, abra Resgatar e digite o IP/PIN exibido."
             )
@@ -404,7 +404,7 @@ private fun computeRecommendation(t: GuideTriageState): RescueRoute {
             badge = "MAIS RÁPIDO",
             icon = Icons.Outlined.Wifi,
             steps = listOf(
-                "No celular secundário, abra ResgateLink > Compartilhar e toque em Iniciar Wi-Fi.",
+                "No celular secundário, abra NexoLocal > Compartilhar e toque em Iniciar Wi-Fi.",
                 "Escolha suas Fotos/Vídeos, Arquivos e gere a Lista de aplicativos.",
                 "No celular principal, abra Resgatar, use a descoberta automática (ou IP:8473) e digite o PIN de 4 dígitos.",
                 "Se preferir, também dá para abrir http://<IP>:8473 direto no navegador."
