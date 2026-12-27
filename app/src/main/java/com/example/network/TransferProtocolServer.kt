@@ -53,12 +53,24 @@ class TransferProtocolServer(
         private set
 
     @Volatile
+    var localDeviceId: String = ""
+        private set
+
+    @Volatile
     var isRunning: Boolean = false
         private set
 
     fun updateSharedFiles(files: List<LocalSharedFile>) {
         sharedFiles.clear()
         sharedFiles.addAll(files)
+    }
+
+    fun updatePin(pin: String) {
+        pairingPin = pin
+    }
+
+    fun updateDeviceId(id: String) {
+        localDeviceId = id
     }
 
     fun start(pin: String): Result<Int> {
@@ -143,6 +155,7 @@ class TransferProtocolServer(
                 path == "/api/ping" -> {
                     val payload = JSONObject().apply {
                         put("app", "NexoLocal")
+                        put("deviceId", localDeviceId)
                         put("deviceName", "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}")
                         put("fileCount", sharedFiles.size)
                         put("supportsInvite", true)
@@ -169,6 +182,7 @@ class TransferProtocolServer(
                     val payload = JSONObject().apply {
                         put("requestId", invite.requestId)
                         put("status", invite.status.name)
+                        put("pinRequired", invite.pinRequired)
                         if (invite.status == InviteStatus.ACCEPTED && invite.sessionToken != null) {
                             put("token", invite.sessionToken)
                         }
@@ -186,6 +200,7 @@ class TransferProtocolServer(
                     val payload = JSONObject().apply {
                         put("requestId", invite.requestId)
                         put("status", invite.status.name)
+                        put("pinRequired", invite.pinRequired)
                         if (invite.status == InviteStatus.ACCEPTED && invite.sessionToken != null) {
                             put("token", invite.sessionToken)
                         }

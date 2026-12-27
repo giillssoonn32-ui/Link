@@ -16,7 +16,8 @@ import java.util.concurrent.TimeUnit
 
 data class InviteStatusResponse(
     val status: InviteStatus,
-    val token: String? = null
+    val token: String? = null,
+    val pinRequired: Boolean = false
 )
 
 class TransferProtocolClient(
@@ -214,6 +215,7 @@ class TransferProtocolClient(
         val statusName = obj.optString("status", InviteStatus.PENDING.name)
         val status = InviteStatus.entries.firstOrNull { it.name == statusName } ?: InviteStatus.PENDING
         val token = obj.optString("token").takeIf { it.isNotBlank() }
-        return InviteStatusResponse(status = status, token = token)
+        val pinRequired = obj.optBoolean("pinRequired", false)
+        return InviteStatusResponse(status = status, token = token, pinRequired = pinRequired)
     }
 }

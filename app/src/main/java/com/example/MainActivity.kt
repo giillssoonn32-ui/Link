@@ -34,6 +34,7 @@ import androidx.compose.material.icons.outlined.Contrast
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Upload
 import androidx.compose.material.icons.outlined.WifiTethering
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -65,7 +66,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.RecoveryViewModel
+import com.example.ui.components.AppUpdatesDialog
 import com.example.ui.components.IncomingInviteDialog
+import com.example.ui.components.PinVerificationDialog
 import com.example.ui.components.RecoveredAppsDialog
 import com.example.ui.screens.GuideScreen
 import com.example.ui.screens.HistoryScreen
@@ -113,6 +116,7 @@ fun NexoLocalApp(
     val localEndpoints by vm.localEndpoints.collectAsStateWithLifecycle()
     val availableStorageBytes by vm.availableStorageBytes.collectAsStateWithLifecycle()
     val discoveredWifiPeers by vm.discoveredWifiPeers.collectAsStateWithLifecycle()
+    val lanDevices by vm.lanDevices.collectAsStateWithLifecycle()
     val isDiscoveringWifi by vm.isDiscoveringWifi.collectAsStateWithLifecycle()
     val pairedBtPeers by vm.pairedBluetoothPeers.collectAsStateWithLifecycle()
     val savedPeers by vm.savedPeers.collectAsStateWithLifecycle()
@@ -128,6 +132,9 @@ fun NexoLocalApp(
     val pendingInvites by vm.pendingInvites.collectAsStateWithLifecycle()
     val authorizedSessions by vm.authorizedSessions.collectAsStateWithLifecycle()
     val authorizedFolders by vm.authorizedFolders.collectAsStateWithLifecycle()
+    val updateState by vm.updateState.collectAsStateWithLifecycle()
+    val updateSourceUrl by vm.updateSourceUrl.collectAsStateWithLifecycle()
+    var showUpdatesDialog by rememberSaveable { mutableStateOf(false) }
 
     val topInvite = pendingInvites.firstOrNull()
     LaunchedEffect(topInvite?.requestId) {
@@ -148,10 +155,32 @@ fun NexoLocalApp(
         )
     }
 
+    receiverState.pinChallenge?.let { challenge ->
+        PinVerificationDialog(
+            targetName = challenge.deviceLabel,
+            isVerifying = challenge.isVerifying,
+            errorMessage = challenge.errorMessage,
+            onConfirm = vm::confirmPinChallenge,
+            onCancel = vm::dismissPinChallenge
+        )
+    }
+
     recoveredAppsReport?.let { report ->
         RecoveredAppsDialog(
             report = report,
             onDismiss = vm::closeAppsReport
+        )
+    }
+
+    if (showUpdatesDialog) {
+        AppUpdatesDialog(
+            updateState = updateState,
+            sourceUrl = updateSourceUrl,
+            radioStatus = radioStatus,
+            requirePinEnabled = senderState.requirePinAfterAccept,
+            onCheckUpdates = vm::checkForAppUpdates,
+            onSaveSourceUrl = vm::saveUpdateSourceUrl,
+            onDismiss = { showUpdatesDialog = false }
         )
     }
 
@@ -184,6 +213,19 @@ fun NexoLocalApp(
                         }
                     },
                     actions = {
+                        IconButton(
+                            onClick = {
+                                vm.refreshDiagnostics()
+                                showUpdatesDialog = true
+                            },
+                            modifier = Modifier.testTag("topbar_updates_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.SystemUpdate,
+                                contentDescription = "Verificar atualizações e compatibilidade Android",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
                         IconButton(
                             onClick = vm::toggleHighContrast,
                             modifier = Modifier.testTag("topbar_high_contrast_toggle")
@@ -270,6 +312,10 @@ fun NexoLocalApp(
                                 onNavigateSend = { currentTab = AppDestination.SEND },
                                 onNavigateGuide = { currentTab = AppDestination.GUIDE },
                                 onNavigateHistory = { currentTab = AppDestination.HISTORY },
+                                onOpenUpdates = {
+                                    vm.refreshDiagnostics()
+                                    showUpdatesDialog = true
+                                },
                                 onRefreshRadios = vm::refreshDiagnostics
                             )
 
@@ -278,16 +324,20 @@ fun NexoLocalApp(
                                 radioStatus = radioStatus,
                                 availableStorageBytes = availableStorageBytes,
                                 discoveredWifiPeers = discoveredWifiPeers,
+                                lanDevices = lanDevices,
                                 isDiscoveringWifi = isDiscoveringWifi,
                                 pairedBluetoothPeers = pairedBtPeers,
                                 savedPeers = savedPeers,
                                 onSetProtocol = vm::setReceiverProtocol,
                                 onUpdateHost = vm::updateManualHost,
                                 onUpdatePort = vm::updateManualPort,
+                                onUpdateTargetQuery = vm::updateTargetQuery,
                                 onUpdatePin = vm::updatePin,
                                 onStartWifiScan = vm::startWifiDiscovery,
                                 onStopWifiScan = vm::stopWifiDiscovery,
                                 onSelectWifiPeer = vm::selectWifiPeer,
+                                onSelectLanHost = vm::selectLanHost,
+                                onSendInviteById = vm::sendInviteByIdOrAddress,
                                 onSelectSavedPeer = vm::selectSavedPeer,
                                 onDeleteSavedPeer = vm::deleteSavedPeer,
                                 onConnectWifi = vm::connectWifi,
@@ -326,11 +376,14 @@ fun NexoLocalApp(
                                 onRemoveFile = vm::removeSharedFile,
                                 onClearFiles = vm::clearSharedFiles,
                                 onRegeneratePin = vm::regeneratePin,
+                                onUpdateCustomPin = vm::updateCustomPin,
+                                onToggleRequirePin = vm::toggleRequirePinAfterAccept,
                                 onToggleKeepScreenOn = vm::toggleKeepScreenOn,
                                 onStartWifiServer = vm::startWifiServer,
                                 onStopWifiServer = vm::stopWifiServer,
                                 onStartBtServer = vm::startBluetoothServer,
                                 onStopBtServer = vm::stopBluetoothServer,
+                                onStartBothServers = vm::startBothServers,
                                 onRefreshRadios = vm::refreshDiagnostics
                             )
 

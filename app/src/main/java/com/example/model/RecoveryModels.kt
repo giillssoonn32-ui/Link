@@ -211,13 +211,24 @@ data class InstalledAppEntry(
 data class DiscoveredWifiPeer(
     val serviceName: String,
     val host: String,
-    val port: Int
+    val port: Int,
+    val deviceId: String = ""
+)
+
+data class LanHostDevice(
+    val ipAddress: String,
+    val hostName: String = "",
+    val isNexoLocal: Boolean = false,
+    val nexoDeviceName: String = "",
+    val nexoDeviceId: String = "",
+    val port: Int = 8473
 )
 
 data class PairedBluetoothPeer(
     val name: String,
     val address: String,
-    val isPhone: Boolean = false
+    val isPhone: Boolean = false,
+    val deviceId: String = ""
 )
 
 data class ActiveTransfer(
@@ -267,7 +278,8 @@ data class ConnectionInvite(
     val protocol: TransportProtocol,
     val status: InviteStatus = InviteStatus.PENDING,
     val createdAt: Long = System.currentTimeMillis(),
-    val sessionToken: String? = null
+    val sessionToken: String? = null,
+    val pinRequired: Boolean = false
 )
 
 data class AuthorizedSession(

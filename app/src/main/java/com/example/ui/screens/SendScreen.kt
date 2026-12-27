@@ -34,8 +34,10 @@ import androidx.compose.material.icons.outlined.Bluetooth
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
@@ -43,10 +45,12 @@ import androidx.compose.material.icons.outlined.ScreenLockPortrait
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Wifi
+import androidx.compose.material.icons.outlined.WifiTethering
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -57,6 +61,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -76,6 +84,7 @@ import com.example.model.formatByteSize
 import com.example.network.NetworkEndpointInfo
 import com.example.ui.SenderUiState
 import com.example.ui.components.CategoryIcon
+import com.example.ui.components.EditCustomPinDialog
 import com.example.ui.components.MessageBanner
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusPill
@@ -96,16 +105,20 @@ fun SendScreen(
     onRemoveFile: (String) -> Unit,
     onClearFiles: () -> Unit,
     onRegeneratePin: () -> Unit,
+    onUpdateCustomPin: (String) -> Unit,
+    onToggleRequirePin: (Boolean) -> Unit,
     onToggleKeepScreenOn: (Boolean) -> Unit,
     onStartWifiServer: () -> Unit,
     onStopWifiServer: () -> Unit,
     onStartBtServer: () -> Unit,
     onStopBtServer: () -> Unit,
+    onStartBothServers: () -> Unit,
     onRefreshRadios: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val view = LocalView.current
+    var showEditPinDialog by remember { mutableStateOf(false) }
     val keepAwake = state.keepScreenOn && (state.isWifiServerRunning || state.isBluetoothServerRunning)
 
     DisposableEffect(view, keepAwake) {
@@ -139,6 +152,17 @@ fun SendScreen(
         if (results[Manifest.permission.BLUETOOTH_CONNECT] == true) {
             onStartBtServer()
         }
+    }
+
+    if (showEditPinDialog) {
+        EditCustomPinDialog(
+            currentPin = state.pairingPin,
+            onSave = { newPin ->
+                onUpdateCustomPin(newPin)
+                showEditPinDialog = false
+            },
+            onDismiss = { showEditPinDialog = false }
+        )
     }
 
     val primaryIp = localEndpoints.firstOrNull()?.ipAddress ?: radioStatus.localWifiIp
@@ -228,7 +252,7 @@ fun SendScreen(
                         ) {
                             Column {
                                 Text(
-                                    text = "PIN de acesso seguro",
+                                    text = "Meu PIN de segurança (pessoal)",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -247,20 +271,30 @@ fun SendScreen(
                                 )
                             }
                             Row {
+                                IconButton(
+                                    onClick = { showEditPinDialog = true },
+                                    modifier = Modifier.testTag("sender_edit_pin_button")
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.Edit,
+                                        contentDescription = "Criar ou alterar meu PIN pessoal",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
                                 if (portalUrl != null) {
                                     IconButton(
-                                        onClick = { copyText(context, "$portalUrl | PIN: ${state.pairingPin}") },
+                                        onClick = { copyText(context, "ID: ${state.deviceId} | $portalUrl | PIN: ${state.pairingPin}") },
                                         modifier = Modifier.testTag("sender_copy_url_button")
                                     ) {
                                         Icon(
                                             Icons.Outlined.ContentCopy,
-                                            contentDescription = "Copiar endereço e PIN",
+                                            contentDescription = "Copiar ID, endereço e PIN",
                                             tint = MaterialTheme.colorScheme.primary
                                         )
                                     }
                                     IconButton(
                                         onClick = {
-                                            val shareText = "NexoLocal pronto!\nEndereço: $portalUrl\nPIN: ${state.pairingPin}"
+                                            val shareText = "NexoLocal pronto!\nID: ${state.deviceId}\nEndereço: $portalUrl\nPIN: ${state.pairingPin}"
                                             val intent = Intent(Intent.ACTION_SEND).apply {
                                                 type = "text/plain"
                                                 putExtra(Intent.EXTRA_TEXT, shareText)
@@ -271,7 +305,7 @@ fun SendScreen(
                                     ) {
                                         Icon(
                                             Icons.Outlined.Share,
-                                            contentDescription = "Compartilhar endereço e PIN",
+                                            contentDescription = "Compartilhar ID, endereço e PIN",
                                             tint = MaterialTheme.colorScheme.primary
                                         )
                                     }
@@ -282,9 +316,49 @@ fun SendScreen(
                                 ) {
                                     Icon(
                                         Icons.Outlined.Refresh,
-                                        contentDescription = "Gerar novo PIN",
+                                        contentDescription = "Gerar novo PIN aleatório",
                                         tint = MaterialTheme.colorScheme.primary
                                     )
+                                }
+                            }
+                        }
+
+                        if (state.deviceId.isNotBlank()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "ID deste celular (Wi-Fi e Bluetooth)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                                        )
+                                        Text(
+                                            text = state.deviceId,
+                                            fontFamily = MonoFontFamily,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.testTag("sender_device_id_display")
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { copyText(context, state.deviceId) },
+                                        modifier = Modifier.testTag("sender_copy_device_id_button")
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.ContentCopy,
+                                            contentDescription = "Copiar ID do celular",
+                                            tint = MaterialTheme.colorScheme.onSecondaryContainer
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -400,6 +474,65 @@ fun SendScreen(
                             }
                         }
 
+                        if (!state.isWifiServerRunning || !state.isBluetoothServerRunning) {
+                            FilledTonalButton(
+                                onClick = {
+                                    if (!state.isBluetoothServerRunning &&
+                                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                        !radioStatus.hasBluetoothConnectPermission
+                                    ) {
+                                        onStartWifiServer()
+                                        btPermissionLauncher.launch(
+                                            arrayOf(
+                                                Manifest.permission.BLUETOOTH_CONNECT,
+                                                Manifest.permission.BLUETOOTH_SCAN
+                                            )
+                                        )
+                                    } else {
+                                        onStartBothServers()
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("sender_start_both_button")
+                            ) {
+                                Icon(Icons.Outlined.WifiTethering, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Ligar Wi-Fi + BT juntos")
+                            }
+                        }
+
+                        // Require personal PIN after invite accept
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    Icons.Outlined.Lock,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Exigir meu PIN após o aceite (segurança extra)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = state.requirePinAfterAccept,
+                                onCheckedChange = onToggleRequirePin,
+                                modifier = Modifier.testTag("sender_require_pin_switch")
+                            )
+                        }
+
                         // Keep screen awake switch for long video transfers
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -449,7 +582,7 @@ fun SendScreen(
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = "Autorize pastas como DCIM, Download, Pictures ou Documents uma única vez. Depois, basta tocar em \"Aceitar\" no convite que o celular principal já abre tudo sozinho.",
+                            text = "Toque aqui NO CELULAR QUE TEM OS ARQUIVOS (ex.: M52). No seletor do Android, entre em uma pasta (como DCIM, Download ou Pictures) antes de tocar em \"USAR ESTA PASTA\". Depois, basta aceitar o convite.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

@@ -24,6 +24,9 @@ class InviteCoordinator(
     private val waiters = ConcurrentHashMap<String, CompletableDeferred<ConnectionInvite>>()
     private val sessions = ConcurrentHashMap<String, AuthorizedSession>()
 
+    @Volatile
+    var requirePinAfterAccept: Boolean = true
+
     private val _pendingInvites = MutableStateFlow<List<ConnectionInvite>>(emptyList())
     val pendingInvites: StateFlow<List<ConnectionInvite>> = _pendingInvites.asStateFlow()
 
@@ -64,16 +67,20 @@ class InviteCoordinator(
         if (current.status != InviteStatus.PENDING) return current
 
         val updated = if (accept) {
-            val token = UUID.randomUUID().toString().replace("-", "")
-            sessions[token] = AuthorizedSession(
-                token = token,
-                deviceName = current.requesterName,
-                address = current.requesterAddress,
-                protocol = current.protocol
-            )
-            current.copy(status = InviteStatus.ACCEPTED, sessionToken = token)
+            if (requirePinAfterAccept) {
+                current.copy(status = InviteStatus.ACCEPTED, sessionToken = null, pinRequired = true)
+            } else {
+                val token = UUID.randomUUID().toString().replace("-", "")
+                sessions[token] = AuthorizedSession(
+                    token = token,
+                    deviceName = current.requesterName,
+                    address = current.requesterAddress,
+                    protocol = current.protocol
+                )
+                current.copy(status = InviteStatus.ACCEPTED, sessionToken = token, pinRequired = false)
+            }
         } else {
-            current.copy(status = InviteStatus.DECLINED, sessionToken = null)
+            current.copy(status = InviteStatus.DECLINED, sessionToken = null, pinRequired = false)
         }
         invites[requestId] = updated
         waiters.remove(requestId)?.complete(updated)

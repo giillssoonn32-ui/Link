@@ -25,6 +25,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.FilterInputStream
@@ -74,12 +75,23 @@ class BluetoothTransferManager(
     private var pairingPin: String = "0000"
 
     @Volatile
+    private var localDeviceId: String = ""
+
+    @Volatile
     var isServerRunning: Boolean = false
         private set
 
     fun updateSharedFiles(files: List<LocalSharedFile>) {
         sharedFiles.clear()
         sharedFiles.addAll(files)
+    }
+
+    fun updatePin(pin: String) {
+        pairingPin = pin
+    }
+
+    fun updateDeviceId(id: String) {
+        localDeviceId = id
     }
 
     @SuppressLint("MissingPermission")
@@ -185,6 +197,19 @@ class BluetoothTransferManager(
             val parts = command.split(":", limit = 3)
 
             when (parts.firstOrNull()) {
+                "PING" -> {
+                    val payload = JSONObject().apply {
+                        put("app", "NexoLocal")
+                        put("deviceId", localDeviceId)
+                        put("deviceName", "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}")
+                        put("supportsInvite", true)
+                    }.toString()
+                    output.writeUTF("OK")
+                    output.writeUTF(payload)
+                    output.flush()
+                    delay(100L)
+                }
+
                 "INVITE" -> {
                     val reqId = parts.getOrNull(1).orEmpty()
                     val deviceName = parts.getOrNull(2).orEmpty().ifBlank {
@@ -200,10 +225,16 @@ class BluetoothTransferManager(
                     onServerEvent("Convite Bluetooth recebido de $deviceName. Aguardando decisão.")
                     val decision = inviteCoordinator.awaitDecision(reqId)
                     runCatching {
-                        if (decision.status == InviteStatus.ACCEPTED && decision.sessionToken != null) {
-                            output.writeUTF("ACCEPTED:${decision.sessionToken}")
-                        } else {
-                            output.writeUTF(decision.status.name)
+                        when {
+                            decision.status == InviteStatus.ACCEPTED && decision.pinRequired -> {
+                                output.writeUTF("ACCEPTED_PIN_REQUIRED")
+                            }
+                            decision.status == InviteStatus.ACCEPTED && decision.sessionToken != null -> {
+                                output.writeUTF("ACCEPTED:${decision.sessionToken}")
+                            }
+                            else -> {
+                                output.writeUTF(decision.status.name)
+                            }
                         }
                         output.flush()
                         delay(150L)
@@ -347,6 +378,33 @@ class BluetoothTransferManager(
     }
 
     @SuppressLint("MissingPermission")
+    suspend fun pingDevice(deviceAddress: String): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!NetworkDiagnostics.hasBluetoothConnectPermission(context)) {
+                error("Permissão de Bluetooth necessária.")
+            }
+            val adapter = bluetoothAdapter ?: error("Bluetooth indisponível.")
+            if (!adapter.isEnabled) error("Bluetooth desativado.")
+            val device = adapter.getRemoteDevice(deviceAddress)
+            val socket = connectRfcommSocket(adapter, device)
+            socket.use { s ->
+                val output = DataOutputStream(s.outputStream)
+                val input = DataInputStream(s.inputStream)
+                output.writeUTF("PING")
+                output.flush()
+                val status = input.readUTF()
+                if (status != "OK") error("Resposta inválida.")
+                val obj = JSONObject(input.readUTF())
+                val id = NetworkDiagnostics.normalizeDeviceId(obj.optString("deviceId", ""))
+                val name = obj.optString("deviceName", "").ifBlank {
+                    runCatching { device.name }.getOrNull().orEmpty().ifBlank { "Celular Bluetooth" }
+                }
+                id to name
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
     suspend fun sendInviteAndAwaitDecision(
         deviceAddress: String,
         requestId: String,
@@ -368,9 +426,15 @@ class BluetoothTransferManager(
                 output.flush()
                 val reply = input.readUTF()
                 when {
+                    reply == "ACCEPTED_PIN_REQUIRED" -> InviteStatusResponse(
+                        status = InviteStatus.ACCEPTED,
+                        token = null,
+                        pinRequired = true
+                    )
                     reply.startsWith("ACCEPTED:") -> InviteStatusResponse(
                         status = InviteStatus.ACCEPTED,
-                        token = reply.removePrefix("ACCEPTED:")
+                        token = reply.removePrefix("ACCEPTED:"),
+                        pinRequired = false
                     )
                     reply == InviteStatus.DECLINED.name -> InviteStatusResponse(InviteStatus.DECLINED)
                     reply == InviteStatus.CANCELLED.name -> InviteStatusResponse(InviteStatus.CANCELLED)

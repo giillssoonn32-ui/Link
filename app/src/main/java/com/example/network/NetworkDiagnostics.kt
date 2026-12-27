@@ -12,6 +12,7 @@ import android.os.StatFs
 import androidx.core.content.ContextCompat
 import com.example.model.DeviceRadioStatus
 import com.example.model.DiscoveredWifiPeer
+import com.example.model.LanHostDevice
 import com.example.model.ProbeResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -23,6 +24,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
@@ -163,6 +165,25 @@ object NetworkDiagnostics {
         }.distinct()
     }
 
+    internal fun normalizeDeviceId(raw: String): String {
+        val cleaned = raw.trim().uppercase()
+            .replace(" ", "")
+            .replace("_", "-")
+        if (cleaned.isEmpty()) return ""
+        val digitsOnly = cleaned.removePrefix("NL-").removePrefix("NL").filter { it.isDigit() }
+        return if (digitsOnly.length in 3..6 && cleaned.replace("-", "").replace("NL", "").all { it.isDigit() }) {
+            "NL-$digitsOnly"
+        } else {
+            cleaned
+        }
+    }
+
+    internal fun isIpv4Address(raw: String): Boolean {
+        val hostPart = raw.trim().substringBefore(":")
+        val parts = hostPart.split(".")
+        return parts.size == 4 && parts.all { it.isNotEmpty() && it.toIntOrNull() in 0..255 }
+    }
+
     internal fun parsePingPeerJson(rawJson: String, host: String, port: Int): DiscoveredWifiPeer? {
         return runCatching {
             val obj = JSONObject(rawJson)
@@ -173,17 +194,20 @@ object NetworkDiagnostics {
                 return null
             }
             val deviceName = obj.optString("deviceName", "").trim().ifBlank { "Celular NexoLocal" }
+            val deviceId = normalizeDeviceId(obj.optString("deviceId", ""))
             DiscoveredWifiPeer(
                 serviceName = deviceName,
                 host = host,
-                port = port
+                port = port,
+                deviceId = deviceId
             )
         }.getOrNull()
     }
 
-    suspend fun scanLocalWifiPeers(
+    suspend fun scanAllWifiHosts(
         port: Int = TransferProtocolServer.DEFAULT_PORT,
-        onPeerFound: (DiscoveredWifiPeer) -> Unit
+        onNexoPeerFound: (DiscoveredWifiPeer) -> Unit,
+        onLanHostFound: (LanHostDevice) -> Unit = {}
     ): List<DiscoveredWifiPeer> = withContext(Dispatchers.IO) {
         val localIps = findAllLocalIpv4Addresses().map { it.ipAddress }.toSet()
         val prefixes = extractSubnetPrefixes(localIps.toList())
@@ -211,7 +235,30 @@ object NetworkDiagnostics {
                         val peer = probeNexoLocalPing(ip, port)
                         if (peer != null) {
                             synchronized(found) { found.add(peer) }
-                            onPeerFound(peer)
+                            onNexoPeerFound(peer)
+                            onLanHostFound(
+                                LanHostDevice(
+                                    ipAddress = ip,
+                                    hostName = peer.serviceName,
+                                    isNexoLocal = true,
+                                    nexoDeviceName = peer.serviceName,
+                                    nexoDeviceId = peer.deviceId,
+                                    port = port
+                                )
+                            )
+                        } else if (isGenericLanHostReachable(ip)) {
+                            val resolvedName = runCatching {
+                                val host = InetAddress.getByName(ip).canonicalHostName.orEmpty()
+                                if (host.isNotBlank() && host != ip) host else ""
+                            }.getOrDefault("")
+                            onLanHostFound(
+                                LanHostDevice(
+                                    ipAddress = ip,
+                                    hostName = resolvedName,
+                                    isNexoLocal = false,
+                                    port = port
+                                )
+                            )
                         }
                     }
                 }
@@ -221,10 +268,34 @@ object NetworkDiagnostics {
         found.distinctBy { "${it.host}:${it.port}" }
     }
 
+    suspend fun scanLocalWifiPeers(
+        port: Int = TransferProtocolServer.DEFAULT_PORT,
+        onPeerFound: (DiscoveredWifiPeer) -> Unit
+    ): List<DiscoveredWifiPeer> = scanAllWifiHosts(port = port, onNexoPeerFound = onPeerFound)
+
+    private fun isGenericLanHostReachable(host: String): Boolean {
+        val reachable = runCatching { InetAddress.getByName(host).isReachable(200) }.getOrDefault(false)
+        if (reachable) return true
+        // Fallback probe on common phone/router TCP ports when ICMP is blocked by Android/router.
+        val commonPorts = intArrayOf(80, 443, 62078, 5555, 8080)
+        for (p in commonPorts) {
+            val ok = try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(host, p), 140)
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+            if (ok) return true
+        }
+        return false
+    }
+
     private fun probeNexoLocalPing(host: String, port: Int): DiscoveredWifiPeer? {
         val tcpOk = try {
             Socket().use { socket ->
-                socket.connect(InetSocketAddress(host, port), 320)
+                socket.connect(InetSocketAddress(host, port), 300)
             }
             true
         } catch (_: Exception) {

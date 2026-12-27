@@ -91,7 +91,9 @@ class RecoveryCoreTests {
 
     @Test
     fun inviteCoordinator_acceptIssuesTokenAndRevokeInvalidatesIt() {
-        val coordinator = com.example.network.InviteCoordinator()
+        val coordinator = com.example.network.InviteCoordinator().apply {
+            requirePinAfterAccept = false
+        }
         val pending = coordinator.createOrGetInvite(
             requestId = "req_accept_001",
             requesterName = "Galaxy S23",
@@ -103,6 +105,7 @@ class RecoveryCoreTests {
 
         val accepted = coordinator.respondToInvite("req_accept_001", accept = true)!!
         assertEquals(com.example.model.InviteStatus.ACCEPTED, accepted.status)
+        assertEquals(false, accepted.pinRequired)
         val token = accepted.sessionToken!!
         assertTrue(coordinator.isTokenValid(token))
         assertEquals(0, coordinator.pendingInvites.value.size)
@@ -110,6 +113,25 @@ class RecoveryCoreTests {
 
         coordinator.revokeSession(token)
         assertEquals(false, coordinator.isTokenValid(token))
+        assertEquals(0, coordinator.authorizedSessions.value.size)
+    }
+
+    @Test
+    fun inviteCoordinator_requirePinAfterAcceptDoesNotIssueToken() {
+        val coordinator = com.example.network.InviteCoordinator()
+        assertTrue(coordinator.requirePinAfterAccept)
+        coordinator.createOrGetInvite(
+            requestId = "req_pin_001",
+            requesterName = "motorola edge 60 pro",
+            requesterAddress = "90:B6:22:02:FA:EE",
+            protocol = com.example.model.TransportProtocol.BLUETOOTH
+        )
+
+        val accepted = coordinator.respondToInvite("req_pin_001", accept = true)!!
+        assertEquals(com.example.model.InviteStatus.ACCEPTED, accepted.status)
+        assertTrue(accepted.pinRequired)
+        assertEquals(null, accepted.sessionToken)
+        assertEquals(0, coordinator.pendingInvites.value.size)
         assertEquals(0, coordinator.authorizedSessions.value.size)
     }
 
@@ -156,11 +178,12 @@ class RecoveryCoreTests {
         assertEquals(listOf("192.168.1.", "10.0.0."), prefixes)
 
         val nexoPeer = com.example.network.NetworkDiagnostics.parsePingPeerJson(
-            """{"app":"NexoLocal","deviceName":"Samsung SM-M526B","fileCount":3}""",
+            """{"app":"NexoLocal","deviceId":"nl-4821","deviceName":"Samsung SM-M526B","fileCount":3}""",
             "192.168.1.15",
             8473
         )
         assertEquals("Samsung SM-M526B", nexoPeer?.serviceName)
+        assertEquals("NL-4821", nexoPeer?.deviceId)
         assertEquals("192.168.1.15", nexoPeer?.host)
 
         val legacyPeer = com.example.network.NetworkDiagnostics.parsePingPeerJson(
@@ -176,6 +199,19 @@ class RecoveryCoreTests {
             8473
         )
         assertEquals(null, unrelated)
+    }
+
+    @Test
+    fun networkDiagnostics_normalizesDeviceIdAndValidatesIpv4() {
+        assertEquals("NL-4821", com.example.network.NetworkDiagnostics.normalizeDeviceId("4821"))
+        assertEquals("NL-4821", com.example.network.NetworkDiagnostics.normalizeDeviceId("nl 4821"))
+        assertEquals("NL-4821", com.example.network.NetworkDiagnostics.normalizeDeviceId("NL-4821"))
+        assertEquals("M52", com.example.network.NetworkDiagnostics.normalizeDeviceId("m52"))
+
+        assertTrue(com.example.network.NetworkDiagnostics.isIpv4Address("192.168.1.15"))
+        assertTrue(com.example.network.NetworkDiagnostics.isIpv4Address("192.168.1.15:8473"))
+        assertEquals(false, com.example.network.NetworkDiagnostics.isIpv4Address("NL-4821"))
+        assertEquals(false, com.example.network.NetworkDiagnostics.isIpv4Address("M52"))
     }
 
     @Test
@@ -239,5 +275,29 @@ class RecoveryCoreTests {
         val decoded = com.example.data.AuthorizedFolderStore.decodeDocId(encoded)
         assertEquals("fld_abc123" to "primary:DCIM/Camera/IMG_2026.jpg", decoded)
         assertEquals(null, com.example.data.AuthorizedFolderStore.decodeDocId("regular_id"))
+    }
+
+    @Test
+    fun appUpdateChecker_comparesVersionsAndParsesGitHubRelease() {
+        assertTrue(com.example.network.AppUpdateChecker.compareVersions("v1.2.0", "1.0") > 0)
+        assertTrue(com.example.network.AppUpdateChecker.compareVersions("v1.0.0", "1.0") == 0)
+        assertTrue(com.example.network.AppUpdateChecker.compareVersions("0.9.5", "1.0") < 0)
+
+        assertEquals(
+            "https://api.github.com/repos/giillssoonn32-ui/Link/releases/latest",
+            com.example.network.AppUpdateChecker.resolveApiUrl("https://github.com/giillssoonn32-ui/Link")
+        )
+
+        val newerJson = """
+            {
+              "tag_name": "v1.2",
+              "html_url": "https://github.com/giillssoonn32-ui/Link/releases/tag/v1.2",
+              "body": "Melhorias para Android 16"
+            }
+        """.trimIndent()
+        val parsed = com.example.network.AppUpdateChecker.parseGitHubReleaseJson(newerJson, "1.0", 1234L)
+        assertEquals(com.example.network.UpdateCheckStatus.UPDATE_AVAILABLE, parsed.status)
+        assertEquals("v1.2", parsed.latestVersion)
+        assertEquals("Melhorias para Android 16", parsed.releaseNotes)
     }
 }

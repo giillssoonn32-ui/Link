@@ -79,6 +79,7 @@ import com.example.data.local.SavedPeerEntity
 import com.example.model.DeviceRadioStatus
 import com.example.model.DiscoveredWifiPeer
 import com.example.model.FileCategory
+import com.example.model.LanHostDevice
 import com.example.model.PairedBluetoothPeer
 import com.example.model.RemoteBrowseEntry
 import com.example.model.TransportProtocol
@@ -99,16 +100,20 @@ fun ReceiveScreen(
     radioStatus: DeviceRadioStatus,
     availableStorageBytes: Long,
     discoveredWifiPeers: List<DiscoveredWifiPeer>,
+    lanDevices: List<LanHostDevice>,
     isDiscoveringWifi: Boolean,
     pairedBluetoothPeers: List<PairedBluetoothPeer>,
     savedPeers: List<SavedPeerEntity>,
     onSetProtocol: (TransportProtocol) -> Unit,
     onUpdateHost: (String) -> Unit,
     onUpdatePort: (String) -> Unit,
+    onUpdateTargetQuery: (String) -> Unit,
     onUpdatePin: (String) -> Unit,
     onStartWifiScan: () -> Unit,
     onStopWifiScan: () -> Unit,
     onSelectWifiPeer: (DiscoveredWifiPeer) -> Unit,
+    onSelectLanHost: (LanHostDevice) -> Unit,
+    onSendInviteById: () -> Unit,
     onSelectSavedPeer: (SavedPeerEntity) -> Unit,
     onDeleteSavedPeer: (String) -> Unit,
     onConnectWifi: () -> Unit,
@@ -158,10 +163,14 @@ fun ReceiveScreen(
             item {
                 SectionHeader(
                     title = "Resgatar arquivos",
-                    subtitle = if (availableStorageBytes > 0L) {
-                        "Espaço livre neste celular: ${formatByteSize(availableStorageBytes)}"
+                    subtitle = if (isConnected) {
+                        if (availableStorageBytes > 0L) {
+                            "Espaço livre neste celular: ${formatByteSize(availableStorageBytes)}"
+                        } else {
+                            "Navegue pelas pastas do celular secundário"
+                        }
                     } else {
-                        "Conecte ao celular secundário por Wi-Fi LAN ou Bluetooth"
+                        "Este celular é o receptor. No outro aparelho (ex.: M52), abra Compartilhar, autorize as pastas e ligue Wi-Fi/BT."
                     }
                 )
             }
@@ -594,6 +603,78 @@ fun ReceiveScreen(
 
                 // Optional PIN fallback toggle
                 item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "Convidar pelo ID do celular",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            OutlinedTextField(
+                                value = state.targetQuery,
+                                onValueChange = onUpdateTargetQuery,
+                                label = {
+                                    Text(
+                                        if (state.protocol == TransportProtocol.WIFI) {
+                                            "ID (ex.: NL-4821) ou IP local"
+                                        } else {
+                                            "ID (ex.: NL-4821) ou nome (ex.: M52)"
+                                        }
+                                    )
+                                },
+                                placeholder = {
+                                    Text(
+                                        if (state.protocol == TransportProtocol.WIFI) {
+                                            "Ex.: NL-4821 ou 192.168.1.15"
+                                        } else {
+                                            "Ex.: NL-4821 ou M52"
+                                        }
+                                    )
+                                },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("receive_target_id_input")
+                            )
+                            Button(
+                                onClick = onSendInviteById,
+                                enabled = !state.isConnecting && !state.isAwaitingInviteApproval && !state.isSearchingById,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("receive_invite_by_id_button")
+                            ) {
+                                if (state.isSearchingById) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Procurando ID...")
+                                } else {
+                                    Icon(Icons.Outlined.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        if (state.protocol == TransportProtocol.WIFI) {
+                                            "Buscar e convidar via Wi-Fi"
+                                        } else {
+                                            "Buscar e convidar via BT"
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(
                             onClick = { showPinFallback = !showPinFallback },
@@ -667,7 +748,7 @@ fun ReceiveScreen(
                             if (discoveredWifiPeers.isEmpty()) {
                                 IllustratedEmptyCard(
                                     drawableRes = R.drawable.img_empty_devices_1798337282435,
-                                    title = if (isDiscoveringWifi) "Procurando na rede..." else "Nenhum celular encontrado ainda",
+                                    title = if (isDiscoveringWifi) "Procurando na rede..." else "Nenhum celular com NexoLocal pronto",
                                     description = "No outro celular, abra o NexoLocal em Compartilhar > Iniciar Wi-Fi (no mesmo Wi-Fi ou Hotspot) e toque em Buscar."
                                 )
                             } else {
@@ -688,14 +769,66 @@ fun ReceiveScreen(
                                             Icon(Icons.Outlined.Wifi, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(peer.serviceName, style = MaterialTheme.typography.titleSmall)
+                                                val idPrefix = if (peer.deviceId.isNotBlank()) "ID: ${peer.deviceId} · " else ""
                                                 Text(
-                                                    "${peer.host}:${peer.port}",
+                                                    "$idPrefix${peer.host}:${peer.port}",
                                                     style = MaterialTheme.typography.bodySmall,
                                                     fontFamily = MonoFontFamily,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )
                                             }
                                             Text("Convidar", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                                        }
+                                    }
+                                }
+                            }
+
+                            val otherLanHosts = lanDevices.filterNot { host ->
+                                host.isNexoLocal || discoveredWifiPeers.any { it.host == host.ipAddress }
+                            }
+                            if (otherLanHosts.isNotEmpty()) {
+                                SectionHeader(
+                                    title = "Outros aparelhos ativos no Wi-Fi (${otherLanHosts.size})",
+                                    subtitle = "IPs locais detectados na rede · toque para tentar convidar"
+                                )
+                                otherLanHosts.forEach { host ->
+                                    Card(
+                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("lan_host_${host.ipAddress}")
+                                            .clickable { onSelectLanHost(host) }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(14.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Outlined.Smartphone,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = host.hostName.ifBlank { "Dispositivo na rede Wi-Fi" },
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = host.ipAddress,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontFamily = MonoFontFamily,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            Text(
+                                                "Testar IP",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = MaterialTheme.colorScheme.secondary
+                                            )
                                         }
                                     }
                                 }
@@ -866,8 +999,9 @@ fun ReceiveScreen(
                                                 )
                                                 Column(modifier = Modifier.weight(1f)) {
                                                     Text(peer.name, style = MaterialTheme.typography.titleSmall)
+                                                    val idPrefix = if (peer.deviceId.isNotBlank()) "ID: ${peer.deviceId} · " else ""
                                                     Text(
-                                                        peer.address,
+                                                        "$idPrefix${peer.address}",
                                                         style = MaterialTheme.typography.bodySmall,
                                                         fontFamily = MonoFontFamily,
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant

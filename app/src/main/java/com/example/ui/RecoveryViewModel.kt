@@ -3,6 +3,7 @@ package com.example.ui
 import android.app.Application
 import android.net.Uri
 import android.os.Build
+import com.example.BuildConfig
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AuthorizedFolderStore
@@ -19,6 +20,7 @@ import com.example.model.DiscoveredWifiPeer
 import com.example.model.FileCategory
 import com.example.model.GuideTriageState
 import com.example.model.InviteStatus
+import com.example.model.LanHostDevice
 import com.example.model.LocalSharedFile
 import com.example.model.PairedBluetoothPeer
 import com.example.model.ProbeResult
@@ -28,6 +30,7 @@ import com.example.model.RemoteFileItem
 import com.example.model.RemoteManifest
 import com.example.model.TransferStatus
 import com.example.model.TransportProtocol
+import com.example.network.AppUpdateChecker
 import com.example.network.BluetoothTransferManager
 import com.example.network.InviteCoordinator
 import com.example.network.NetworkDiagnostics
@@ -36,6 +39,8 @@ import com.example.network.NsdHelper
 import com.example.network.RemoteBrowseProvider
 import com.example.network.TransferProtocolClient
 import com.example.network.TransferProtocolServer
+import com.example.network.UpdateCheckResult
+import com.example.network.UpdateCheckStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -56,10 +61,22 @@ data class FolderBreadcrumb(
     val documentId: String
 )
 
+data class PinChallenge(
+    val protocol: TransportProtocol,
+    val host: String,
+    val port: Int,
+    val peerAddress: String,
+    val deviceLabel: String,
+    val isVerifying: Boolean = false,
+    val errorMessage: String? = null
+)
+
 data class ReceiverUiState(
     val protocol: TransportProtocol = TransportProtocol.WIFI,
     val manualHost: String = "",
     val manualPort: String = TransferProtocolServer.DEFAULT_PORT.toString(),
+    val targetQuery: String = "",
+    val isSearchingById: Boolean = false,
     val pin: String = "",
     val sessionToken: String? = null,
     val isConnecting: Boolean = false,
@@ -67,6 +84,7 @@ data class ReceiverUiState(
     val inviteCountdownSec: Int = 0,
     val pendingInviteTarget: String? = null,
     val activeInviteRequestId: String? = null,
+    val pinChallenge: PinChallenge? = null,
     val connectedPeerLabel: String? = null,
     val connectedAddress: String? = null,
     val connectedProtocol: TransportProtocol? = null,
@@ -104,6 +122,8 @@ data class SenderUiState(
     val isBluetoothServerRunning: Boolean = false,
     val serverPort: Int = TransferProtocolServer.DEFAULT_PORT,
     val pairingPin: String = generatePin(),
+    val deviceId: String = "",
+    val requirePinAfterAccept: Boolean = true,
     val keepScreenOn: Boolean = true,
     val activeOutgoingFile: String? = null,
     val outgoingSentBytes: Long = 0L,
@@ -121,6 +141,8 @@ data class SenderUiState(
 }
 
 private fun generatePin(): String = Random.nextInt(1000, 9999).toString()
+
+private fun generateDeviceId(): String = "NL-${Random.nextInt(1000, 9999)}"
 
 class RecoveryViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -172,7 +194,10 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
     val radioStatus: StateFlow<DeviceRadioStatus> = _radioStatus.asStateFlow()
 
     private val _lanScannedPeers = MutableStateFlow<List<DiscoveredWifiPeer>>(emptyList())
+    private val _lanDevices = MutableStateFlow<List<LanHostDevice>>(emptyList())
+    val lanDevices: StateFlow<List<LanHostDevice>> = _lanDevices.asStateFlow()
     private val _isLanScanning = MutableStateFlow(false)
+    private val _btDeviceIds = MutableStateFlow<Map<String, String>>(emptyMap())
 
     val discoveredWifiPeers: StateFlow<List<DiscoveredWifiPeer>> = combine(
         nsdHelper.discoveredPeers,
@@ -180,7 +205,7 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
     ) { nsdPeers, lanPeers ->
         val merged = linkedMapOf<String, DiscoveredWifiPeer>()
         nsdPeers.forEach { merged["${it.host}:${it.port}"] = it }
-        // Prefer friendly deviceName returned directly by /api/ping when both find the same host:port.
+        // Prefer friendly deviceName and deviceId returned directly by /api/ping when both find the same host:port.
         lanPeers.forEach { merged["${it.host}:${it.port}"] = it }
         merged.values.sortedBy { it.serviceName.lowercase() }
     }.stateIn(
@@ -201,7 +226,19 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
     )
 
     private val _pairedBluetoothPeers = MutableStateFlow<List<PairedBluetoothPeer>>(emptyList())
-    val pairedBluetoothPeers: StateFlow<List<PairedBluetoothPeer>> = _pairedBluetoothPeers.asStateFlow()
+    val pairedBluetoothPeers: StateFlow<List<PairedBluetoothPeer>> = combine(
+        _pairedBluetoothPeers,
+        _btDeviceIds
+    ) { peers, ids ->
+        peers.map { peer ->
+            val knownId = ids[peer.address].orEmpty()
+            if (knownId.isNotBlank()) peer.copy(deviceId = knownId) else peer
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
 
     val transferHistory: StateFlow<List<TransferRecord>> = repository.transferHistory.stateIn(
         scope = viewModelScope,
@@ -234,6 +271,47 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
     private val _highContrastEnabled = MutableStateFlow(prefs.getBoolean("high_contrast", false))
     val highContrastEnabled: StateFlow<Boolean> = _highContrastEnabled.asStateFlow()
 
+    private val _updateSourceUrl = MutableStateFlow(
+        prefs.getString("update_source_url", AppUpdateChecker.DEFAULT_RELEASES_API_URL)
+            ?.takeIf { it.isNotBlank() }
+            ?: AppUpdateChecker.DEFAULT_RELEASES_API_URL
+    )
+    val updateSourceUrl: StateFlow<String> = _updateSourceUrl.asStateFlow()
+
+    private val _updateState = MutableStateFlow(
+        UpdateCheckResult(
+            status = UpdateCheckStatus.IDLE,
+            currentVersion = BuildConfig.VERSION_NAME,
+            checkedAtMillis = prefs.getLong("last_update_check_ms", 0L).takeIf { it > 0L }
+        )
+    )
+    val updateState: StateFlow<UpdateCheckResult> = _updateState.asStateFlow()
+
+    fun checkForAppUpdates() {
+        val currentVersion = BuildConfig.VERSION_NAME
+        val source = _updateSourceUrl.value
+        viewModelScope.launch {
+            _updateState.update {
+                it.copy(
+                    status = UpdateCheckStatus.CHECKING,
+                    currentVersion = currentVersion,
+                    message = "Consultando atualizações..."
+                )
+            }
+            val result = AppUpdateChecker.checkForUpdates(currentVersion = currentVersion, sourceUrl = source)
+            result.checkedAtMillis?.let { ts ->
+                prefs.edit().putLong("last_update_check_ms", ts).apply()
+            }
+            _updateState.value = result
+        }
+    }
+
+    fun saveUpdateSourceUrl(rawUrl: String) {
+        val clean = rawUrl.trim().ifBlank { AppUpdateChecker.DEFAULT_RELEASES_API_URL }
+        prefs.edit().putString("update_source_url", clean).apply()
+        _updateSourceUrl.value = clean
+    }
+
     fun toggleHighContrast() {
         val next = !_highContrastEnabled.value
         _highContrastEnabled.value = next
@@ -253,6 +331,26 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
     val appsReportError: StateFlow<String?> = _appsReportError.asStateFlow()
 
     init {
+        val savedPin = prefs.getString("custom_pin", null)?.takeIf { it.length in 4..6 }
+        val initialPin = savedPin ?: generatePin().also {
+            prefs.edit().putString("custom_pin", it).apply()
+        }
+        val savedDeviceId = prefs.getString("device_id", null)?.takeIf { it.isNotBlank() }
+        val initialDeviceId = savedDeviceId ?: generateDeviceId().also {
+            prefs.edit().putString("device_id", it).apply()
+        }
+        wifiServer.updateDeviceId(initialDeviceId)
+        bluetoothManager.updateDeviceId(initialDeviceId)
+        val requirePin = prefs.getBoolean("require_pin_after_accept", true)
+        inviteCoordinator.requirePinAfterAccept = requirePin
+        _senderState.update {
+            it.copy(
+                pairingPin = initialPin,
+                deviceId = initialDeviceId,
+                requirePinAfterAccept = requirePin
+            )
+        }
+
         refreshDiagnostics()
         viewModelScope.launch {
             val count = repository.getInstalledLauncherApps().size
@@ -288,6 +386,10 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
         _receiverState.update { it.copy(manualPort = filtered, errorMessage = null) }
     }
 
+    fun updateTargetQuery(value: String) {
+        _receiverState.update { it.copy(targetQuery = value, errorMessage = null) }
+    }
+
     fun updatePin(value: String) {
         val filtered = value.filter { it.isDigit() }.take(6)
         _receiverState.update { it.copy(pin = filtered, errorMessage = null) }
@@ -302,14 +404,24 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
         nsdHelper.startDiscovery()
         lanScanJob?.cancel()
         _lanScannedPeers.value = emptyList()
+        _lanDevices.value = emptyList()
         _isLanScanning.value = true
         lanScanJob = viewModelScope.launch {
             try {
-                NetworkDiagnostics.scanLocalWifiPeers(
+                NetworkDiagnostics.scanAllWifiHosts(
                     port = TransferProtocolServer.DEFAULT_PORT,
-                    onPeerFound = { peer ->
+                    onNexoPeerFound = { peer ->
                         _lanScannedPeers.update { current ->
                             (current.filterNot { it.host == peer.host && it.port == peer.port } + peer)
+                        }
+                    },
+                    onLanHostFound = { lanHost ->
+                        _lanDevices.update { current ->
+                            val updated = current.filterNot { it.ipAddress == lanHost.ipAddress } + lanHost
+                            updated.sortedWith(
+                                compareByDescending<LanHostDevice> { it.isNexoLocal }
+                                    .thenBy { it.ipAddress.substringAfterLast(".").toIntOrNull() ?: 999 }
+                            )
                         }
                     }
                 )
@@ -336,6 +448,161 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
             )
         }
         sendWifiInvite()
+    }
+
+    fun selectLanHost(host: LanHostDevice) {
+        _receiverState.update {
+            it.copy(
+                protocol = TransportProtocol.WIFI,
+                manualHost = host.ipAddress,
+                manualPort = host.port.toString(),
+                errorMessage = null
+            )
+        }
+        sendWifiInvite()
+    }
+
+    fun sendInviteByIdOrAddress() {
+        val raw = _receiverState.value.targetQuery.trim()
+        if (raw.isEmpty()) {
+            _receiverState.update {
+                it.copy(errorMessage = "Digite o ID do celular (ex.: NL-4821), o nome ou o IP local.")
+            }
+            return
+        }
+
+        val protocol = _receiverState.value.protocol
+        if (protocol == TransportProtocol.WIFI) {
+            if (NetworkDiagnostics.isIpv4Address(raw)) {
+                val hostPart = raw.substringBefore(":").trim()
+                val portPart = raw.substringAfter(":", "").toIntOrNull()
+                    ?: _receiverState.value.manualPort.toIntOrNull()
+                    ?: TransferProtocolServer.DEFAULT_PORT
+                _receiverState.update {
+                    it.copy(
+                        manualHost = hostPart,
+                        manualPort = portPart.toString(),
+                        errorMessage = null
+                    )
+                }
+                sendWifiInvite()
+                return
+            }
+
+            val normalizedId = NetworkDiagnostics.normalizeDeviceId(raw)
+            val cached = discoveredWifiPeers.value.firstOrNull { peer ->
+                (peer.deviceId.isNotBlank() && peer.deviceId.equals(normalizedId, ignoreCase = true)) ||
+                    peer.serviceName.contains(raw, ignoreCase = true)
+            }
+            if (cached != null) {
+                selectWifiPeer(cached)
+                return
+            }
+
+            viewModelScope.launch {
+                _receiverState.update {
+                    it.copy(
+                        isSearchingById = true,
+                        errorMessage = null,
+                        infoMessage = "Procurando $normalizedId no Wi-Fi..."
+                    )
+                }
+                val found = try {
+                    val scanned = NetworkDiagnostics.scanAllWifiHosts(
+                        port = TransferProtocolServer.DEFAULT_PORT,
+                        onNexoPeerFound = { peer ->
+                            _lanScannedPeers.update { current ->
+                                (current.filterNot { it.host == peer.host && it.port == peer.port } + peer)
+                            }
+                        },
+                        onLanHostFound = { lanHost ->
+                            _lanDevices.update { current ->
+                                val updated = current.filterNot { it.ipAddress == lanHost.ipAddress } + lanHost
+                                updated.sortedWith(
+                                    compareByDescending<LanHostDevice> { it.isNexoLocal }
+                                        .thenBy { it.ipAddress.substringAfterLast(".").toIntOrNull() ?: 999 }
+                                )
+                            }
+                        }
+                    )
+                    scanned.firstOrNull { peer ->
+                        (peer.deviceId.isNotBlank() && peer.deviceId.equals(normalizedId, ignoreCase = true)) ||
+                            peer.serviceName.contains(raw, ignoreCase = true)
+                    }
+                } finally {
+                    _receiverState.update { it.copy(isSearchingById = false) }
+                }
+
+                if (found != null) {
+                    selectWifiPeer(found)
+                } else {
+                    _receiverState.update {
+                        it.copy(
+                            infoMessage = null,
+                            errorMessage = "Não encontrei $normalizedId no Wi-Fi. Confira se o outro celular está na mesma rede e em Compartilhar > Iniciar Wi-Fi."
+                        )
+                    }
+                }
+            }
+        } else {
+            // Bluetooth lookup by Device ID (NL-XXXX), paired name (ex.: M52), or MAC address
+            val normalizedId = NetworkDiagnostics.normalizeDeviceId(raw)
+            val currentPeers = pairedBluetoothPeers.value
+            val directMatch = currentPeers.firstOrNull { peer ->
+                (peer.deviceId.isNotBlank() && peer.deviceId.equals(normalizedId, ignoreCase = true)) ||
+                    peer.address.equals(raw, ignoreCase = true) ||
+                    peer.name.equals(raw, ignoreCase = true) ||
+                    peer.name.contains(raw, ignoreCase = true)
+            }
+            if (directMatch != null) {
+                sendBluetoothInvite(directMatch)
+                return
+            }
+
+            val phonesToProbe = currentPeers.filter { it.isPhone }.ifEmpty { currentPeers }
+            if (phonesToProbe.isEmpty()) {
+                _receiverState.update {
+                    it.copy(errorMessage = "Nenhum celular Bluetooth pareado. Pareie os aparelhos nas configurações do Android.")
+                }
+                return
+            }
+
+            viewModelScope.launch {
+                _receiverState.update {
+                    it.copy(
+                        isSearchingById = true,
+                        errorMessage = null,
+                        infoMessage = "Procurando $normalizedId via Bluetooth..."
+                    )
+                }
+                try {
+                    var matchedPeer: PairedBluetoothPeer? = null
+                    for (peer in phonesToProbe) {
+                        val pingRes = bluetoothManager.pingDevice(peer.address).getOrNull() ?: continue
+                        val (remoteId, _) = pingRes
+                        if (remoteId.isNotBlank()) {
+                            _btDeviceIds.update { it + (peer.address to remoteId) }
+                            if (remoteId.equals(normalizedId, ignoreCase = true)) {
+                                matchedPeer = peer.copy(deviceId = remoteId)
+                                break
+                            }
+                        }
+                    }
+                    if (matchedPeer != null) {
+                        sendBluetoothInvite(matchedPeer)
+                    } else {
+                        _receiverState.update {
+                            it.copy(
+                                infoMessage = null,
+                                errorMessage = "Não encontrei $normalizedId nos celulares Bluetooth pareados. Abra Compartilhar > Iniciar BT no outro aparelho."
+                            )
+                        }
+                    }
+                } finally {
+                    _receiverState.update { it.copy(isSearchingById = false) }
+                }
+            }
+        }
     }
 
     fun selectSavedPeer(peer: SavedPeerEntity) {
@@ -410,16 +677,34 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
                     when (statusRes?.status) {
                         InviteStatus.ACCEPTED -> {
                             val token = statusRes.token
-                            onConnectionAuthorized(
-                                protocol = TransportProtocol.WIFI,
-                                host = host,
-                                port = port,
-                                peerAddress = "$host:$port",
-                                fallbackLabel = host,
-                                pin = "",
-                                token = token,
-                                successMessagePrefix = "Convite aceito!"
-                            )
+                            if (statusRes.pinRequired && token.isNullOrBlank()) {
+                                _receiverState.update {
+                                    it.copy(
+                                        isAwaitingInviteApproval = false,
+                                        activeInviteRequestId = null,
+                                        pendingInviteTarget = null,
+                                        pinChallenge = PinChallenge(
+                                            protocol = TransportProtocol.WIFI,
+                                            host = host,
+                                            port = port,
+                                            peerAddress = "$host:$port",
+                                            deviceLabel = host
+                                        ),
+                                        infoMessage = "Convite aceito! Digite seu PIN pessoal para desbloquear as pastas."
+                                    )
+                                }
+                            } else {
+                                onConnectionAuthorized(
+                                    protocol = TransportProtocol.WIFI,
+                                    host = host,
+                                    port = port,
+                                    peerAddress = "$host:$port",
+                                    fallbackLabel = host,
+                                    pin = "",
+                                    token = token,
+                                    successMessagePrefix = "Convite aceito!"
+                                )
+                            }
                             return@launch
                         }
 
@@ -494,17 +779,35 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
             result.onSuccess { res ->
                 when (res.status) {
                     InviteStatus.ACCEPTED -> {
-                        val token = res.token.orEmpty()
-                        onConnectionAuthorized(
-                            protocol = TransportProtocol.BLUETOOTH,
-                            host = peer.address,
-                            port = 0,
-                            peerAddress = peer.address,
-                            fallbackLabel = peer.name,
-                            pin = "",
-                            token = token,
-                            successMessagePrefix = "Convite Bluetooth aceito!"
-                        )
+                        val token = res.token
+                        if (res.pinRequired && token.isNullOrBlank()) {
+                            _receiverState.update {
+                                it.copy(
+                                    isAwaitingInviteApproval = false,
+                                    activeInviteRequestId = null,
+                                    pendingInviteTarget = null,
+                                    pinChallenge = PinChallenge(
+                                        protocol = TransportProtocol.BLUETOOTH,
+                                        host = peer.address,
+                                        port = 0,
+                                        peerAddress = peer.address,
+                                        deviceLabel = peer.name
+                                    ),
+                                    infoMessage = "Convite aceito por ${peer.name}! Digite seu PIN pessoal para desbloquear."
+                                )
+                            }
+                        } else {
+                            onConnectionAuthorized(
+                                protocol = TransportProtocol.BLUETOOTH,
+                                host = peer.address,
+                                port = 0,
+                                peerAddress = peer.address,
+                                fallbackLabel = peer.name,
+                                pin = "",
+                                token = token,
+                                successMessagePrefix = "Convite Bluetooth aceito!"
+                            )
+                        }
                     }
 
                     InviteStatus.DECLINED -> _receiverState.update {
@@ -559,6 +862,57 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
                 else "Convite recusado para ${updated.requesterName}."
             )
         }
+    }
+
+    fun confirmPinChallenge(enteredPin: String) {
+        val challenge = _receiverState.value.pinChallenge ?: return
+        val cleanPin = enteredPin.filter { it.isDigit() }.trim()
+        if (cleanPin.length < 4) {
+            _receiverState.update {
+                it.copy(pinChallenge = challenge.copy(errorMessage = "Digite de 4 a 6 dígitos."))
+            }
+            return
+        }
+        viewModelScope.launch {
+            _receiverState.update {
+                it.copy(pinChallenge = challenge.copy(isVerifying = true, errorMessage = null))
+            }
+            val verifyRes = if (challenge.protocol == TransportProtocol.WIFI) {
+                wifiClient.browseRemote(challenge.host, challenge.port, pin = cleanPin, token = null, folderId = "", documentId = "")
+            } else {
+                bluetoothManager.browseRemote(challenge.peerAddress, cleanPin, folderId = "", documentId = "")
+            }
+            if (verifyRes.isSuccess) {
+                _receiverState.update { it.copy(pin = cleanPin, pinChallenge = null) }
+                onConnectionAuthorized(
+                    protocol = challenge.protocol,
+                    host = challenge.host,
+                    port = challenge.port,
+                    peerAddress = challenge.peerAddress,
+                    fallbackLabel = challenge.deviceLabel,
+                    pin = cleanPin,
+                    token = null,
+                    successMessagePrefix = "PIN confirmado!"
+                )
+            } else {
+                val msg = verifyRes.exceptionOrNull()?.message.orEmpty()
+                val friendly = if (msg.contains("negado", ignoreCase = true) ||
+                    msg.contains("inválido", ignoreCase = true) ||
+                    msg.contains("403")
+                ) {
+                    "PIN incorreto. Confira o PIN no outro celular."
+                } else {
+                    msg.ifBlank { "Não foi possível validar o PIN. Tente novamente." }
+                }
+                _receiverState.update {
+                    it.copy(pinChallenge = challenge.copy(isVerifying = false, errorMessage = friendly))
+                }
+            }
+        }
+    }
+
+    fun dismissPinChallenge() {
+        _receiverState.update { it.copy(pinChallenge = null) }
     }
 
     fun revokeAuthorizedSession(token: String) {
@@ -1292,19 +1646,40 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
         _senderState.update { it.copy(sharedFiles = emptyList(), infoMessage = "Lista limpa.") }
     }
 
-    fun regeneratePin() {
-        val newPin = generatePin()
-        val wasWifi = _senderState.value.isWifiServerRunning
-        val wasBt = _senderState.value.isBluetoothServerRunning
-        _senderState.update { it.copy(pairingPin = newPin, infoMessage = "Novo PIN gerado: $newPin") }
-        if (wasWifi) {
-            stopWifiServer()
-            startWifiServer()
+    fun updateCustomPin(newPin: String) {
+        val clean = newPin.filter { it.isDigit() }.take(6)
+        if (clean.length !in 4..6) return
+        prefs.edit().putString("custom_pin", clean).apply()
+        wifiServer.updatePin(clean)
+        bluetoothManager.updatePin(clean)
+        _senderState.update {
+            it.copy(
+                pairingPin = clean,
+                errorMessage = null,
+                infoMessage = "Seu PIN pessoal foi salvo e já está ativo."
+            )
         }
-        if (wasBt) {
-            stopBluetoothServer()
+    }
+
+    fun toggleRequirePinAfterAccept(enabled: Boolean) {
+        prefs.edit().putBoolean("require_pin_after_accept", enabled).apply()
+        inviteCoordinator.requirePinAfterAccept = enabled
+        _senderState.update { it.copy(requirePinAfterAccept = enabled) }
+    }
+
+    fun startBothServers() {
+        startWifiServer()
+        if (NetworkDiagnostics.hasBluetoothConnectPermission(getApplication())) {
             startBluetoothServer()
         }
+    }
+
+    fun regeneratePin() {
+        val newPin = generatePin()
+        prefs.edit().putString("custom_pin", newPin).apply()
+        wifiServer.updatePin(newPin)
+        bluetoothManager.updatePin(newPin)
+        _senderState.update { it.copy(pairingPin = newPin, infoMessage = "Novo PIN gerado e salvo: $newPin") }
     }
 
     fun startWifiServer() {
