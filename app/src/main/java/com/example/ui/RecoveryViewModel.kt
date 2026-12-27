@@ -1,0 +1,1191 @@
+package com.example.ui
+
+import android.app.Application
+import android.net.Uri
+import android.os.Build
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.RecoveryRepository
+import com.example.data.local.RecoveryDatabase
+import com.example.data.local.SavedPeerEntity
+import com.example.data.local.TransferRecord
+import com.example.model.ActiveTransfer
+import com.example.model.AuthorizedSession
+import com.example.model.ConnectionInvite
+import com.example.model.DeviceRadioStatus
+import com.example.model.DiscoveredWifiPeer
+import com.example.model.FileCategory
+import com.example.model.GuideTriageState
+import com.example.model.InviteStatus
+import com.example.model.LocalSharedFile
+import com.example.model.PairedBluetoothPeer
+import com.example.model.ProbeResult
+import com.example.model.RecoveredAppsReport
+import com.example.model.RemoteFileItem
+import com.example.model.RemoteManifest
+import com.example.model.TransferStatus
+import com.example.model.TransportProtocol
+import com.example.network.BluetoothTransferManager
+import com.example.network.InviteCoordinator
+import com.example.network.NetworkDiagnostics
+import com.example.network.NetworkEndpointInfo
+import com.example.network.NsdHelper
+import com.example.network.TransferProtocolClient
+import com.example.network.TransferProtocolServer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import java.util.UUID
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlin.random.Random
+
+data class ReceiverUiState(
+    val protocol: TransportProtocol = TransportProtocol.WIFI,
+    val manualHost: String = "",
+    val manualPort: String = TransferProtocolServer.DEFAULT_PORT.toString(),
+    val pin: String = "",
+    val sessionToken: String? = null,
+    val isConnecting: Boolean = false,
+    val isAwaitingInviteApproval: Boolean = false,
+    val inviteCountdownSec: Int = 0,
+    val pendingInviteTarget: String? = null,
+    val activeInviteRequestId: String? = null,
+    val connectedPeerLabel: String? = null,
+    val connectedAddress: String? = null,
+    val connectedProtocol: TransportProtocol? = null,
+    val remoteManifest: RemoteManifest? = null,
+    val selectedFileIds: Set<String> = emptySet(),
+    val activeTransfers: List<ActiveTransfer> = emptyList(),
+    val categoryFilter: FileCategory? = null,
+    val errorMessage: String? = null,
+    val infoMessage: String? = null
+) {
+    val isDownloading: Boolean
+        get() = activeTransfers.any {
+            it.status == TransferStatus.IN_PROGRESS || it.status == TransferStatus.QUEUED
+        }
+    val hasFailedTransfers: Boolean
+        get() = activeTransfers.any {
+            it.status == TransferStatus.FAILED || it.status == TransferStatus.CANCELLED
+        }
+    val selectedTotalBytes: Long
+        get() = remoteManifest?.items?.filter { it.id in selectedFileIds }?.sumOf { it.sizeBytes } ?: 0L
+}
+
+data class SenderUiState(
+    val sharedFiles: List<LocalSharedFile> = emptyList(),
+    val isPreparingFiles: Boolean = false,
+    val isWifiServerRunning: Boolean = false,
+    val isBluetoothServerRunning: Boolean = false,
+    val serverPort: Int = TransferProtocolServer.DEFAULT_PORT,
+    val pairingPin: String = generatePin(),
+    val keepScreenOn: Boolean = true,
+    val activeOutgoingFile: String? = null,
+    val outgoingSentBytes: Long = 0L,
+    val outgoingTotalBytes: Long = 0L,
+    val installedAppsCount: Int? = null,
+    val serverEvents: List<String> = emptyList(),
+    val errorMessage: String? = null,
+    val infoMessage: String? = null
+) {
+    val totalSharedBytes: Long get() = sharedFiles.sumOf { it.sizeBytes }
+    val outgoingProgress: Float
+        get() = if (outgoingTotalBytes > 0L) {
+            (outgoingSentBytes.toFloat() / outgoingTotalBytes.toFloat()).coerceIn(0f, 1f)
+        } else 0f
+}
+
+private fun generatePin(): String = Random.nextInt(1000, 9999).toString()
+
+class RecoveryViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val database = RecoveryDatabase.getInstance(application)
+    private val repository = RecoveryRepository(application, database.recoveryDao())
+    private val wifiClient = TransferProtocolClient(repository)
+    private val nsdHelper = NsdHelper(application)
+
+    private val inviteCoordinator = InviteCoordinator()
+
+    private val wifiServer = TransferProtocolServer(
+        repository = repository,
+        inviteCoordinator = inviteCoordinator,
+        scope = viewModelScope,
+        onEvent = ::appendServerEvent,
+        onOutgoingProgress = { name, sent, total ->
+            _senderState.update {
+                it.copy(
+                    activeOutgoingFile = name,
+                    outgoingSentBytes = sent,
+                    outgoingTotalBytes = total
+                )
+            }
+        }
+    )
+
+    private val bluetoothManager = BluetoothTransferManager(
+        context = application,
+        repository = repository,
+        inviteCoordinator = inviteCoordinator,
+        scope = viewModelScope,
+        onServerEvent = ::appendServerEvent
+    )
+
+    private var downloadJob: Job? = null
+    private var inviteJob: Job? = null
+
+    val pendingInvites: StateFlow<List<ConnectionInvite>> = inviteCoordinator.pendingInvites
+    val authorizedSessions: StateFlow<List<AuthorizedSession>> = inviteCoordinator.authorizedSessions
+
+    private val _radioStatus = MutableStateFlow(NetworkDiagnostics.inspectRadios(application))
+    val radioStatus: StateFlow<DeviceRadioStatus> = _radioStatus.asStateFlow()
+
+    val discoveredWifiPeers: StateFlow<List<DiscoveredWifiPeer>> = nsdHelper.discoveredPeers
+    val isDiscoveringWifi: StateFlow<Boolean> = nsdHelper.isDiscovering
+
+    private val _pairedBluetoothPeers = MutableStateFlow<List<PairedBluetoothPeer>>(emptyList())
+    val pairedBluetoothPeers: StateFlow<List<PairedBluetoothPeer>> = _pairedBluetoothPeers.asStateFlow()
+
+    val transferHistory: StateFlow<List<TransferRecord>> = repository.transferHistory.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val savedPeers: StateFlow<List<SavedPeerEntity>> = repository.savedPeers.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    private val _receiverState = MutableStateFlow(ReceiverUiState())
+    val receiverState: StateFlow<ReceiverUiState> = _receiverState.asStateFlow()
+
+    private val _senderState = MutableStateFlow(SenderUiState())
+    val senderState: StateFlow<SenderUiState> = _senderState.asStateFlow()
+
+    private val _triageState = MutableStateFlow(GuideTriageState())
+    val triageState: StateFlow<GuideTriageState> = _triageState.asStateFlow()
+
+    private val _probeResult = MutableStateFlow<ProbeResult?>(null)
+    val probeResult: StateFlow<ProbeResult?> = _probeResult.asStateFlow()
+
+    private val _isProbing = MutableStateFlow(false)
+    val isProbing: StateFlow<Boolean> = _isProbing.asStateFlow()
+
+    private val prefs = application.getSharedPreferences("resgatelink_prefs", android.content.Context.MODE_PRIVATE)
+    private val _highContrastEnabled = MutableStateFlow(prefs.getBoolean("high_contrast", false))
+    val highContrastEnabled: StateFlow<Boolean> = _highContrastEnabled.asStateFlow()
+
+    fun toggleHighContrast() {
+        val next = !_highContrastEnabled.value
+        _highContrastEnabled.value = next
+        prefs.edit().putBoolean("high_contrast", next).apply()
+    }
+
+    private val _localEndpoints = MutableStateFlow<List<NetworkEndpointInfo>>(emptyList())
+    val localEndpoints: StateFlow<List<NetworkEndpointInfo>> = _localEndpoints.asStateFlow()
+
+    private val _availableStorageBytes = MutableStateFlow(0L)
+    val availableStorageBytes: StateFlow<Long> = _availableStorageBytes.asStateFlow()
+
+    private val _recoveredAppsReport = MutableStateFlow<RecoveredAppsReport?>(null)
+    val recoveredAppsReport: StateFlow<RecoveredAppsReport?> = _recoveredAppsReport.asStateFlow()
+
+    private val _appsReportError = MutableStateFlow<String?>(null)
+    val appsReportError: StateFlow<String?> = _appsReportError.asStateFlow()
+
+    init {
+        refreshDiagnostics()
+        viewModelScope.launch {
+            val count = repository.getInstalledLauncherApps().size
+            _senderState.update { it.copy(installedAppsCount = count) }
+        }
+    }
+
+    fun refreshDiagnostics() {
+        val status = NetworkDiagnostics.inspectRadios(getApplication())
+        _radioStatus.value = status
+        _localEndpoints.value = NetworkDiagnostics.findAllLocalIpv4Addresses()
+        _availableStorageBytes.value = NetworkDiagnostics.getAvailableStorageBytes()
+        _pairedBluetoothPeers.value = bluetoothManager.getPairedDevices()
+    }
+
+    // --- Receiver Actions ---
+
+    fun setReceiverProtocol(protocol: TransportProtocol) {
+        _receiverState.update {
+            it.copy(protocol = protocol, errorMessage = null, infoMessage = null)
+        }
+        if (protocol == TransportProtocol.BLUETOOTH) {
+            refreshDiagnostics()
+        }
+    }
+
+    fun updateManualHost(value: String) {
+        _receiverState.update { it.copy(manualHost = value, errorMessage = null) }
+    }
+
+    fun updateManualPort(value: String) {
+        val filtered = value.filter { it.isDigit() }.take(5)
+        _receiverState.update { it.copy(manualPort = filtered, errorMessage = null) }
+    }
+
+    fun updatePin(value: String) {
+        val filtered = value.filter { it.isDigit() }.take(6)
+        _receiverState.update { it.copy(pin = filtered, errorMessage = null) }
+    }
+
+    fun setCategoryFilter(category: FileCategory?) {
+        _receiverState.update { it.copy(categoryFilter = category) }
+    }
+
+    fun startWifiDiscovery() {
+        refreshDiagnostics()
+        nsdHelper.startDiscovery()
+    }
+
+    fun stopWifiDiscovery() {
+        nsdHelper.stopDiscovery()
+    }
+
+    fun selectWifiPeer(peer: DiscoveredWifiPeer) {
+        _receiverState.update {
+            it.copy(
+                protocol = TransportProtocol.WIFI,
+                manualHost = peer.host,
+                manualPort = peer.port.toString(),
+                errorMessage = null
+            )
+        }
+        sendWifiInvite()
+    }
+
+    fun selectSavedPeer(peer: SavedPeerEntity) {
+        val protocol = if (peer.protocol == TransportProtocol.BLUETOOTH.name) {
+            TransportProtocol.BLUETOOTH
+        } else {
+            TransportProtocol.WIFI
+        }
+        if (protocol == TransportProtocol.BLUETOOTH) {
+            _receiverState.update { it.copy(protocol = protocol, errorMessage = null) }
+            sendBluetoothInvite(PairedBluetoothPeer(name = peer.label, address = peer.host))
+        } else {
+            _receiverState.update {
+                it.copy(
+                    protocol = protocol,
+                    manualHost = peer.host,
+                    manualPort = peer.port.toString(),
+                    errorMessage = null
+                )
+            }
+            sendWifiInvite()
+        }
+    }
+
+    fun deleteSavedPeer(addressKey: String) {
+        viewModelScope.launch { repository.deletePeer(addressKey) }
+    }
+
+    fun sendWifiInvite() {
+        val state = _receiverState.value
+        val host = state.manualHost.trim()
+        val port = state.manualPort.toIntOrNull() ?: TransferProtocolServer.DEFAULT_PORT
+        if (host.isEmpty()) {
+            _receiverState.update { it.copy(errorMessage = "Informe o IP ou selecione um aparelho descoberto na rede.") }
+            return
+        }
+
+        inviteJob?.cancel()
+        val requestId = UUID.randomUUID().toString().replace("-", "").take(16)
+        val myDevice = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
+
+        inviteJob = viewModelScope.launch {
+            _receiverState.update {
+                it.copy(
+                    isAwaitingInviteApproval = true,
+                    inviteCountdownSec = 60,
+                    pendingInviteTarget = "$host:$port",
+                    activeInviteRequestId = requestId,
+                    errorMessage = null,
+                    infoMessage = "Convite enviado para $host:$port. Aceite no celular secundário."
+                )
+            }
+
+            val initial = wifiClient.sendInvite(host, port, requestId, myDevice)
+            if (initial.isFailure) {
+                _receiverState.update {
+                    it.copy(
+                        isAwaitingInviteApproval = false,
+                        activeInviteRequestId = null,
+                        pendingInviteTarget = null,
+                        errorMessage = initial.exceptionOrNull()?.message
+                            ?: "Não foi possível enviar o convite. Confira se o servidor Wi-Fi está ativo."
+                    )
+                }
+                return@launch
+            }
+
+            try {
+                for (secLeft in 60 downTo 1) {
+                    _receiverState.update { it.copy(inviteCountdownSec = secLeft) }
+                    val statusRes = wifiClient.checkInviteStatus(host, port, requestId).getOrNull()
+                    when (statusRes?.status) {
+                        InviteStatus.ACCEPTED -> {
+                            val token = statusRes.token
+                            val manifestRes = wifiClient.fetchManifest(host, port, token = token)
+                            manifestRes.onSuccess { manifest ->
+                                repository.savePeer(
+                                    addressKey = "$host:$port",
+                                    label = manifest.deviceName,
+                                    protocol = TransportProtocol.WIFI,
+                                    host = host,
+                                    port = port
+                                )
+                                _receiverState.update {
+                                    it.copy(
+                                        isAwaitingInviteApproval = false,
+                                        activeInviteRequestId = null,
+                                        pendingInviteTarget = null,
+                                        sessionToken = token,
+                                        connectedPeerLabel = manifest.deviceName,
+                                        connectedAddress = "$host:$port",
+                                        connectedProtocol = TransportProtocol.WIFI,
+                                        remoteManifest = manifest,
+                                        selectedFileIds = emptySet(),
+                                        infoMessage = "Convite aceito! Conectado a ${manifest.deviceName}."
+                                    )
+                                }
+                            }.onFailure { err ->
+                                _receiverState.update {
+                                    it.copy(
+                                        isAwaitingInviteApproval = false,
+                                        activeInviteRequestId = null,
+                                        errorMessage = err.message ?: "Aceito, mas falhou ao listar arquivos."
+                                    )
+                                }
+                            }
+                            return@launch
+                        }
+
+                        InviteStatus.DECLINED -> {
+                            _receiverState.update {
+                                it.copy(
+                                    isAwaitingInviteApproval = false,
+                                    activeInviteRequestId = null,
+                                    pendingInviteTarget = null,
+                                    errorMessage = "Convite recusado pelo celular secundário."
+                                )
+                            }
+                            return@launch
+                        }
+
+                        InviteStatus.CANCELLED, InviteStatus.EXPIRED -> {
+                            _receiverState.update {
+                                it.copy(
+                                    isAwaitingInviteApproval = false,
+                                    activeInviteRequestId = null,
+                                    pendingInviteTarget = null,
+                                    errorMessage = "O convite expirou sem resposta. Tente novamente."
+                                )
+                            }
+                            return@launch
+                        }
+
+                        else -> Unit
+                    }
+                    delay(1000L)
+                }
+
+                _receiverState.update {
+                    it.copy(
+                        isAwaitingInviteApproval = false,
+                        activeInviteRequestId = null,
+                        pendingInviteTarget = null,
+                        errorMessage = "Tempo esgotado aguardando aceitação."
+                    )
+                }
+            } catch (_: CancellationException) {
+                wifiClient.cancelInvite(host, port, requestId)
+                _receiverState.update {
+                    it.copy(
+                        isAwaitingInviteApproval = false,
+                        activeInviteRequestId = null,
+                        pendingInviteTarget = null,
+                        infoMessage = "Convite cancelado."
+                    )
+                }
+            }
+        }
+    }
+
+    fun sendBluetoothInvite(peer: PairedBluetoothPeer) {
+        inviteJob?.cancel()
+        val requestId = UUID.randomUUID().toString().replace("-", "").take(16)
+        val myDevice = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
+
+        inviteJob = viewModelScope.launch {
+            _receiverState.update {
+                it.copy(
+                    isAwaitingInviteApproval = true,
+                    inviteCountdownSec = 60,
+                    pendingInviteTarget = peer.name,
+                    activeInviteRequestId = requestId,
+                    errorMessage = null,
+                    infoMessage = "Convite Bluetooth enviado para ${peer.name}. Aceite no outro celular."
+                )
+            }
+            val result = bluetoothManager.sendInviteAndAwaitDecision(peer.address, requestId, myDevice)
+            result.onSuccess { res ->
+                when (res.status) {
+                    InviteStatus.ACCEPTED -> {
+                        val token = res.token.orEmpty()
+                        val manifestRes = bluetoothManager.fetchManifest(peer.address, token)
+                        manifestRes.onSuccess { manifest ->
+                            repository.savePeer(
+                                addressKey = peer.address,
+                                label = peer.name,
+                                protocol = TransportProtocol.BLUETOOTH,
+                                host = peer.address,
+                                port = 0
+                            )
+                            _receiverState.update {
+                                it.copy(
+                                    isAwaitingInviteApproval = false,
+                                    activeInviteRequestId = null,
+                                    pendingInviteTarget = null,
+                                    sessionToken = token,
+                                    connectedPeerLabel = manifest.deviceName.ifBlank { peer.name },
+                                    connectedAddress = peer.address,
+                                    connectedProtocol = TransportProtocol.BLUETOOTH,
+                                    remoteManifest = manifest,
+                                    selectedFileIds = emptySet(),
+                                    infoMessage = "Convite Bluetooth aceito por ${peer.name}!"
+                                )
+                            }
+                        }.onFailure { err ->
+                            _receiverState.update {
+                                it.copy(
+                                    isAwaitingInviteApproval = false,
+                                    activeInviteRequestId = null,
+                                    errorMessage = err.message ?: "Falha ao carregar lista via Bluetooth."
+                                )
+                            }
+                        }
+                    }
+
+                    InviteStatus.DECLINED -> _receiverState.update {
+                        it.copy(
+                            isAwaitingInviteApproval = false,
+                            activeInviteRequestId = null,
+                            pendingInviteTarget = null,
+                            errorMessage = "Convite Bluetooth recusado por ${peer.name}."
+                        )
+                    }
+
+                    else -> _receiverState.update {
+                        it.copy(
+                            isAwaitingInviteApproval = false,
+                            activeInviteRequestId = null,
+                            pendingInviteTarget = null,
+                            errorMessage = "Convite Bluetooth expirou ou foi cancelado."
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) return@onFailure
+                _receiverState.update {
+                    it.copy(
+                        isAwaitingInviteApproval = false,
+                        activeInviteRequestId = null,
+                        pendingInviteTarget = null,
+                        errorMessage = err.message ?: "Não foi possível enviar convite Bluetooth."
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelOutgoingInvite() {
+        inviteJob?.cancel()
+        inviteJob = null
+        _receiverState.update {
+            it.copy(
+                isAwaitingInviteApproval = false,
+                activeInviteRequestId = null,
+                pendingInviteTarget = null
+            )
+        }
+    }
+
+    fun respondToIncomingInvite(requestId: String, accept: Boolean) {
+        val updated = inviteCoordinator.respondToInvite(requestId, accept)
+        if (updated != null) {
+            appendServerEvent(
+                if (accept) "Convite aceito para ${updated.requesterName}."
+                else "Convite recusado para ${updated.requesterName}."
+            )
+        }
+    }
+
+    fun revokeAuthorizedSession(token: String) {
+        inviteCoordinator.revokeSession(token)
+        appendServerEvent("Acesso de dispositivo autorizado revogado.")
+    }
+
+    fun connectWifi() {
+        val state = _receiverState.value
+        val host = state.manualHost.trim()
+        val port = state.manualPort.toIntOrNull() ?: TransferProtocolServer.DEFAULT_PORT
+        val pin = state.pin.trim()
+
+        if (host.isEmpty()) {
+            _receiverState.update { it.copy(errorMessage = "Informe o endereço IP do celular secundário.") }
+            return
+        }
+        if (pin.length < 4) {
+            _receiverState.update { it.copy(errorMessage = "Informe o PIN de 4 dígitos exibido no celular secundário.") }
+            return
+        }
+
+        viewModelScope.launch {
+            _receiverState.update { it.copy(isConnecting = true, errorMessage = null, infoMessage = null) }
+            val result = wifiClient.fetchManifest(host, port, pin)
+            result.onSuccess { manifest ->
+                repository.savePeer(
+                    addressKey = "$host:$port",
+                    label = manifest.deviceName,
+                    protocol = TransportProtocol.WIFI,
+                    host = host,
+                    port = port
+                )
+                _receiverState.update {
+                    it.copy(
+                        isConnecting = false,
+                        connectedPeerLabel = manifest.deviceName,
+                        connectedAddress = "$host:$port",
+                        connectedProtocol = TransportProtocol.WIFI,
+                        remoteManifest = manifest,
+                        selectedFileIds = emptySet(),
+                        infoMessage = "Conectado a ${manifest.deviceName} via Wi-Fi LAN."
+                    )
+                }
+            }.onFailure { err ->
+                _receiverState.update {
+                    it.copy(
+                        isConnecting = false,
+                        errorMessage = err.message ?: "Não foi possível conectar via Wi-Fi."
+                    )
+                }
+            }
+        }
+    }
+
+    fun connectBluetooth(peer: PairedBluetoothPeer) {
+        val pin = _receiverState.value.pin.trim()
+        if (pin.length < 4) {
+            _receiverState.update { it.copy(errorMessage = "Digite o PIN de 4 dígitos antes de conectar ao Bluetooth.") }
+            return
+        }
+        viewModelScope.launch {
+            _receiverState.update { it.copy(isConnecting = true, errorMessage = null, infoMessage = null) }
+            val result = bluetoothManager.fetchManifest(peer.address, pin)
+            result.onSuccess { manifest ->
+                repository.savePeer(
+                    addressKey = peer.address,
+                    label = peer.name,
+                    protocol = TransportProtocol.BLUETOOTH,
+                    host = peer.address,
+                    port = 0
+                )
+                _receiverState.update {
+                    it.copy(
+                        isConnecting = false,
+                        connectedPeerLabel = manifest.deviceName.ifBlank { peer.name },
+                        connectedAddress = peer.address,
+                        connectedProtocol = TransportProtocol.BLUETOOTH,
+                        remoteManifest = manifest,
+                        selectedFileIds = emptySet(),
+                        infoMessage = "Conectado a ${peer.name} via Bluetooth."
+                    )
+                }
+            }.onFailure { err ->
+                _receiverState.update {
+                    it.copy(
+                        isConnecting = false,
+                        errorMessage = err.message ?: "Falha ao conectar via Bluetooth. Confira se o servidor está ativo."
+                    )
+                }
+            }
+        }
+    }
+
+    fun refreshRemoteManifest() {
+        val state = _receiverState.value
+        val protocol = state.connectedProtocol ?: return
+        val address = state.connectedAddress ?: return
+        val pin = state.pin.trim()
+        val token = state.sessionToken
+        viewModelScope.launch {
+            _receiverState.update { it.copy(isConnecting = true, errorMessage = null) }
+            val result = if (protocol == TransportProtocol.WIFI) {
+                val host = address.substringBefore(":")
+                val port = address.substringAfter(":", TransferProtocolServer.DEFAULT_PORT.toString())
+                    .toIntOrNull() ?: TransferProtocolServer.DEFAULT_PORT
+                wifiClient.fetchManifest(host, port, pin = pin, token = token)
+            } else {
+                bluetoothManager.fetchManifest(address, token ?: pin)
+            }
+            result.onSuccess { manifest ->
+                _receiverState.update {
+                    it.copy(
+                        isConnecting = false,
+                        remoteManifest = manifest,
+                        infoMessage = "Lista atualizada: ${manifest.items.size} arquivo(s) disponível(is)."
+                    )
+                }
+            }.onFailure { err ->
+                _receiverState.update {
+                    it.copy(
+                        isConnecting = false,
+                        errorMessage = err.message ?: "Falha ao atualizar lista remota."
+                    )
+                }
+            }
+        }
+    }
+
+    fun disconnectPeer() {
+        downloadJob?.cancel()
+        downloadJob = null
+        _receiverState.update {
+            it.copy(
+                sessionToken = null,
+                connectedPeerLabel = null,
+                connectedAddress = null,
+                connectedProtocol = null,
+                remoteManifest = null,
+                selectedFileIds = emptySet(),
+                errorMessage = null,
+                infoMessage = null
+            )
+        }
+    }
+
+    fun toggleFileSelection(fileId: String) {
+        _receiverState.update { state ->
+            val next = if (fileId in state.selectedFileIds) {
+                state.selectedFileIds - fileId
+            } else {
+                state.selectedFileIds + fileId
+            }
+            state.copy(selectedFileIds = next)
+        }
+    }
+
+    fun selectAllVisibleFiles() {
+        val state = _receiverState.value
+        val items = state.remoteManifest?.items.orEmpty()
+        val visibleIds = items.filter {
+            state.categoryFilter == null || it.category == state.categoryFilter
+        }.map { it.id }.toSet()
+        _receiverState.update {
+            val next = if (it.selectedFileIds.containsAll(visibleIds) && visibleIds.isNotEmpty()) {
+                it.selectedFileIds - visibleIds
+            } else {
+                it.selectedFileIds + visibleIds
+            }
+            it.copy(selectedFileIds = next)
+        }
+    }
+
+    fun downloadSelectedFiles() {
+        val state = _receiverState.value
+        val manifest = state.remoteManifest ?: return
+        val protocol = state.connectedProtocol ?: return
+        val address = state.connectedAddress ?: return
+        val peerName = state.connectedPeerLabel ?: "Dispositivo remoto"
+        val pin = state.pin.trim()
+
+        val targets = manifest.items.filter { it.id in state.selectedFileIds }
+        if (targets.isEmpty()) {
+            _receiverState.update { it.copy(errorMessage = "Selecione ao menos um arquivo para recuperar.") }
+            return
+        }
+
+        downloadJob?.cancel()
+        downloadJob = viewModelScope.launch {
+            val initialQueue = targets.map { item ->
+                ActiveTransfer(
+                    fileId = item.id,
+                    fileName = item.displayName,
+                    category = item.category,
+                    protocol = protocol,
+                    bytesTransferred = 0L,
+                    totalBytes = item.sizeBytes,
+                    speedBytesPerSec = 0L,
+                    status = TransferStatus.QUEUED
+                )
+            }
+            _receiverState.update {
+                it.copy(activeTransfers = initialQueue, errorMessage = null, infoMessage = null)
+            }
+
+            var successCount = 0
+            try {
+                for (item in targets) {
+                    updateTransfer(item.id) { it.copy(status = TransferStatus.IN_PROGRESS) }
+                    val result = if (protocol == TransportProtocol.WIFI) {
+                        val host = address.substringBefore(":")
+                        val port = address.substringAfter(":", TransferProtocolServer.DEFAULT_PORT.toString())
+                            .toIntOrNull() ?: TransferProtocolServer.DEFAULT_PORT
+                        wifiClient.downloadFile(
+                            host = host,
+                            port = port,
+                            pin = pin,
+                            token = state.sessionToken,
+                            item = item
+                        ) { read, total, speed ->
+                            updateTransfer(item.id) {
+                                it.copy(
+                                    bytesTransferred = read,
+                                    totalBytes = if (total > 0L) total else it.totalBytes,
+                                    speedBytesPerSec = speed,
+                                    status = TransferStatus.IN_PROGRESS
+                                )
+                            }
+                        }
+                    } else {
+                        bluetoothManager.downloadFile(
+                            deviceAddress = address,
+                            credential = state.sessionToken ?: pin,
+                            item = item
+                        ) { read, total, speed ->
+                            updateTransfer(item.id) {
+                                it.copy(
+                                    bytesTransferred = read,
+                                    totalBytes = if (total > 0L) total else it.totalBytes,
+                                    speedBytesPerSec = speed,
+                                    status = TransferStatus.IN_PROGRESS
+                                )
+                            }
+                        }
+                    }
+
+                    result.onSuccess { (saveResult, hashVerified) ->
+                        successCount++
+                        updateTransfer(item.id) {
+                            it.copy(
+                                bytesTransferred = saveResult.bytesWritten,
+                                totalBytes = maxOf(it.totalBytes, saveResult.bytesWritten),
+                                status = TransferStatus.COMPLETED
+                            )
+                        }
+                        repository.logTransfer(
+                            TransferRecord(
+                                fileName = item.displayName,
+                                category = item.category.name,
+                                protocol = protocol.name,
+                                direction = "RECEIVED",
+                                sizeBytes = saveResult.bytesWritten,
+                                status = TransferStatus.COMPLETED.name,
+                                peerName = peerName,
+                                savedUri = saveResult.savedUri,
+                                sha256Verified = hashVerified
+                            )
+                        )
+                    }.onFailure { err ->
+                        if (err is CancellationException) throw err
+                        updateTransfer(item.id) {
+                            it.copy(
+                                status = TransferStatus.FAILED,
+                                errorMessage = err.message ?: "Erro na transferência"
+                            )
+                        }
+                        repository.logTransfer(
+                            TransferRecord(
+                                fileName = item.displayName,
+                                category = item.category.name,
+                                protocol = protocol.name,
+                                direction = "RECEIVED",
+                                sizeBytes = item.sizeBytes,
+                                status = TransferStatus.FAILED.name,
+                                peerName = peerName,
+                                errorMessage = err.message.orEmpty()
+                            )
+                        )
+                    }
+                }
+                _availableStorageBytes.value = NetworkDiagnostics.getAvailableStorageBytes()
+                _receiverState.update {
+                    it.copy(
+                        selectedFileIds = emptySet(),
+                        infoMessage = "$successCount de ${targets.size} arquivo(s) salvo(s) em Fotos/Vídeos/Downloads > ResgateLink."
+                    )
+                }
+            } catch (_: CancellationException) {
+                _receiverState.update { state ->
+                    state.copy(
+                        activeTransfers = state.activeTransfers.map { t ->
+                            if (t.status == TransferStatus.IN_PROGRESS || t.status == TransferStatus.QUEUED) {
+                                t.copy(status = TransferStatus.CANCELLED, errorMessage = "Cancelado pelo usuário")
+                            } else t
+                        },
+                        infoMessage = "Transferência cancelada ($successCount concluído(s))."
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadAllAsZip() {
+        downloadZipArchive(useSelectedOnly = false)
+    }
+
+    fun downloadSelectedAsZip() {
+        downloadZipArchive(useSelectedOnly = true)
+    }
+
+    private fun downloadZipArchive(useSelectedOnly: Boolean) {
+        val state = _receiverState.value
+        val manifest = state.remoteManifest ?: return
+        if (state.connectedProtocol != TransportProtocol.WIFI) return
+        val address = state.connectedAddress ?: return
+        val targetItems = if (useSelectedOnly) {
+            manifest.items.filter { it.id in state.selectedFileIds }
+        } else {
+            manifest.items
+        }
+        if (targetItems.isEmpty()) return
+
+        val selectedIds = if (useSelectedOnly) targetItems.map { it.id }.toSet() else emptySet()
+        val host = address.substringBefore(":")
+        val port = address.substringAfter(":", TransferProtocolServer.DEFAULT_PORT.toString())
+            .toIntOrNull() ?: TransferProtocolServer.DEFAULT_PORT
+        val peerName = state.connectedPeerLabel ?: "Dispositivo remoto"
+        val estimatedTotal = targetItems.sumOf { it.sizeBytes }
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmm", java.util.Locale.US).format(java.util.Date())
+        val prefix = if (useSelectedOnly) "ResgateLink_selecao_" else "ResgateLink_"
+        val zipName = "$prefix$stamp.zip"
+        val zipId = "zip_${stamp}_${if (useSelectedOnly) "sel" else "all"}"
+
+        downloadJob?.cancel()
+        downloadJob = viewModelScope.launch {
+            _receiverState.update {
+                it.copy(
+                    activeTransfers = listOf(
+                        ActiveTransfer(
+                            fileId = zipId,
+                            fileName = zipName,
+                            category = FileCategory.DOCUMENT,
+                            protocol = TransportProtocol.WIFI,
+                            bytesTransferred = 0L,
+                            totalBytes = estimatedTotal,
+                            speedBytesPerSec = 0L,
+                            status = TransferStatus.IN_PROGRESS
+                        )
+                    ),
+                    errorMessage = null,
+                    infoMessage = null
+                )
+            }
+            val result = wifiClient.downloadArchiveZip(
+                host = host,
+                port = port,
+                pin = state.pin.trim(),
+                token = state.sessionToken,
+                selectedIds = selectedIds,
+                archiveName = zipName,
+                estimatedTotalBytes = estimatedTotal,
+                onProgress = { read, total, speed ->
+                    updateTransfer(zipId) {
+                        it.copy(
+                            bytesTransferred = read,
+                            totalBytes = maxOf(total, read),
+                            speedBytesPerSec = speed,
+                            status = TransferStatus.IN_PROGRESS
+                        )
+                    }
+                }
+            )
+            result.onSuccess { saved ->
+                updateTransfer(zipId) {
+                    it.copy(
+                        bytesTransferred = saved.bytesWritten,
+                        totalBytes = maxOf(it.totalBytes, saved.bytesWritten),
+                        status = TransferStatus.COMPLETED
+                    )
+                }
+                repository.logTransfer(
+                    TransferRecord(
+                        fileName = zipName,
+                        category = FileCategory.DOCUMENT.name,
+                        protocol = TransportProtocol.WIFI.name,
+                        direction = "RECEIVED",
+                        sizeBytes = saved.bytesWritten,
+                        status = TransferStatus.COMPLETED.name,
+                        peerName = peerName,
+                        savedUri = saved.savedUri,
+                        sha256Verified = false
+                    )
+                )
+                _availableStorageBytes.value = NetworkDiagnostics.getAvailableStorageBytes()
+                _receiverState.update {
+                    it.copy(
+                        selectedFileIds = if (useSelectedOnly) emptySet() else it.selectedFileIds,
+                        infoMessage = "Pacote ZIP (${targetItems.size} item(ns)) salvo em Downloads > ResgateLink."
+                    )
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) {
+                    updateTransfer(zipId) {
+                        it.copy(status = TransferStatus.CANCELLED, errorMessage = "Cancelado pelo usuário")
+                    }
+                    return@onFailure
+                }
+                updateTransfer(zipId) {
+                    it.copy(status = TransferStatus.FAILED, errorMessage = err.message ?: "Erro ao baixar ZIP")
+                }
+            }
+        }
+    }
+
+    fun cancelActiveDownloads() {
+        downloadJob?.cancel()
+        downloadJob = null
+    }
+
+    fun retryFailedDownloads() {
+        val failedIds = _receiverState.value.activeTransfers
+            .filter { it.status == TransferStatus.FAILED || it.status == TransferStatus.CANCELLED }
+            .map { it.fileId }
+            .toSet()
+        if (failedIds.isEmpty()) return
+        _receiverState.update { it.copy(selectedFileIds = failedIds) }
+        downloadSelectedFiles()
+    }
+
+    private fun updateTransfer(fileId: String, transform: (ActiveTransfer) -> ActiveTransfer) {
+        _receiverState.update { state ->
+            state.copy(
+                activeTransfers = state.activeTransfers.map { item ->
+                    if (item.fileId == fileId) transform(item) else item
+                }
+            )
+        }
+    }
+
+    fun clearCompletedTransfers() {
+        _receiverState.update { state ->
+            state.copy(
+                activeTransfers = state.activeTransfers.filter {
+                    it.status == TransferStatus.IN_PROGRESS || it.status == TransferStatus.QUEUED
+                }
+            )
+        }
+    }
+
+    // --- Sender Actions ---
+
+    fun addSharedUris(uris: List<Uri>, forcedCategory: FileCategory? = null) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _senderState.update { it.copy(isPreparingFiles = true, errorMessage = null) }
+            val resolved = repository.resolveLocalSharedFiles(uris, forcedCategory)
+            _senderState.update { state ->
+                val existingUris = state.sharedFiles.mapNotNull { it.uri }.toSet()
+                val uniqueNew = resolved.filter { it.uri == null || it.uri !in existingUris }
+                val merged = state.sharedFiles + uniqueNew
+                wifiServer.updateSharedFiles(merged)
+                bluetoothManager.updateSharedFiles(merged)
+                state.copy(
+                    sharedFiles = merged,
+                    isPreparingFiles = false,
+                    infoMessage = "${uniqueNew.size} item(ns) adicionado(s) ao compartilhamento."
+                )
+            }
+        }
+    }
+
+    fun addInstalledAppsManifest() {
+        viewModelScope.launch {
+            _senderState.update { it.copy(isPreparingFiles = true, errorMessage = null) }
+            val manifestFile = repository.buildAppsManifestFile()
+            _senderState.update { state ->
+                val filtered = state.sharedFiles.filterNot { it.category == FileCategory.APP_LIST }
+                val merged = filtered + manifestFile
+                wifiServer.updateSharedFiles(merged)
+                bluetoothManager.updateSharedFiles(merged)
+                state.copy(
+                    sharedFiles = merged,
+                    isPreparingFiles = false,
+                    infoMessage = "Lista de aplicativos gerada e pronta para envio."
+                )
+            }
+        }
+    }
+
+    fun removeSharedFile(id: String) {
+        _senderState.update { state ->
+            val updated = state.sharedFiles.filterNot { it.id == id }
+            wifiServer.updateSharedFiles(updated)
+            bluetoothManager.updateSharedFiles(updated)
+            state.copy(sharedFiles = updated)
+        }
+    }
+
+    fun clearSharedFiles() {
+        wifiServer.updateSharedFiles(emptyList())
+        bluetoothManager.updateSharedFiles(emptyList())
+        _senderState.update { it.copy(sharedFiles = emptyList(), infoMessage = "Lista limpa.") }
+    }
+
+    fun regeneratePin() {
+        val newPin = generatePin()
+        val wasWifi = _senderState.value.isWifiServerRunning
+        val wasBt = _senderState.value.isBluetoothServerRunning
+        _senderState.update { it.copy(pairingPin = newPin, infoMessage = "Novo PIN gerado: $newPin") }
+        if (wasWifi) {
+            stopWifiServer()
+            startWifiServer()
+        }
+        if (wasBt) {
+            stopBluetoothServer()
+            startBluetoothServer()
+        }
+    }
+
+    fun startWifiServer() {
+        refreshDiagnostics()
+        val pin = _senderState.value.pairingPin
+        wifiServer.updateSharedFiles(_senderState.value.sharedFiles)
+        val result = wifiServer.start(pin)
+        result.onSuccess { port ->
+            nsdHelper.registerService(Build.MODEL, port) { ok, detail ->
+                if (ok) appendServerEvent("Anunciado na rede Wi-Fi como $detail")
+                else if (detail != null) appendServerEvent("Aviso NSD: $detail")
+            }
+            _senderState.update {
+                it.copy(
+                    isWifiServerRunning = true,
+                    serverPort = port,
+                    errorMessage = null,
+                    infoMessage = "Servidor Wi-Fi ativo. Informe o IP, porta $port e PIN $pin no outro celular."
+                )
+            }
+        }.onFailure { err ->
+            _senderState.update {
+                it.copy(isWifiServerRunning = false, errorMessage = err.message)
+            }
+        }
+    }
+
+    fun stopWifiServer() {
+        nsdHelper.unregisterService()
+        wifiServer.stop()
+        _senderState.update { it.copy(isWifiServerRunning = false) }
+        appendServerEvent("Servidor Wi-Fi encerrado.")
+    }
+
+    fun startBluetoothServer() {
+        refreshDiagnostics()
+        val pin = _senderState.value.pairingPin
+        bluetoothManager.updateSharedFiles(_senderState.value.sharedFiles)
+        val result = bluetoothManager.startServer(pin)
+        result.onSuccess {
+            _senderState.update {
+                it.copy(
+                    isBluetoothServerRunning = true,
+                    errorMessage = null,
+                    infoMessage = "Servidor Bluetooth RFCOMM ativo. Use o PIN $pin no celular principal."
+                )
+            }
+        }.onFailure { err ->
+            _senderState.update {
+                it.copy(isBluetoothServerRunning = false, errorMessage = err.message)
+            }
+        }
+    }
+
+    fun stopBluetoothServer() {
+        bluetoothManager.stopServer()
+        _senderState.update { it.copy(isBluetoothServerRunning = false) }
+        appendServerEvent("Servidor Bluetooth encerrado.")
+    }
+
+    private fun appendServerEvent(message: String) {
+        _senderState.update { state ->
+            state.copy(serverEvents = (listOf(message) + state.serverEvents).take(8))
+        }
+    }
+
+    fun toggleKeepScreenOn(enabled: Boolean) {
+        _senderState.update { it.copy(keepScreenOn = enabled) }
+    }
+
+    fun openAppsReportFromUri(uriString: String) {
+        viewModelScope.launch {
+            _appsReportError.value = null
+            repository.readAppListFromUri(uriString)
+                .onSuccess { report -> _recoveredAppsReport.value = report }
+                .onFailure { err ->
+                    _appsReportError.value = err.message ?: "Não foi possível ler a lista de aplicativos."
+                }
+        }
+    }
+
+    fun closeAppsReport() {
+        _recoveredAppsReport.value = null
+        _appsReportError.value = null
+    }
+
+    // --- Guide & Diagnostic Actions ---
+
+    fun updateTriage(transform: (GuideTriageState) -> GuideTriageState) {
+        _triageState.update(transform)
+    }
+
+    fun resetTriage() {
+        _triageState.value = GuideTriageState()
+    }
+
+    fun runPortProbe(host: String, portText: String) {
+        val port = portText.toIntOrNull() ?: TransferProtocolServer.DEFAULT_PORT
+        viewModelScope.launch {
+            _isProbing.value = true
+            _probeResult.value = NetworkDiagnostics.probeTcpEndpoint(host, port)
+            _isProbing.value = false
+        }
+    }
+
+    // --- History Actions ---
+
+    fun deleteHistoryRecord(id: Long) {
+        viewModelScope.launch { repository.deleteTransfer(id) }
+    }
+
+    fun clearHistory() {
+        viewModelScope.launch { repository.clearHistory() }
+    }
+
+    fun dismissMessages() {
+        _receiverState.update { it.copy(errorMessage = null, infoMessage = null) }
+        _senderState.update { it.copy(errorMessage = null, infoMessage = null) }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        downloadJob?.cancel()
+        inviteJob?.cancel()
+        inviteCoordinator.clearAll()
+        nsdHelper.stopDiscovery()
+        nsdHelper.unregisterService()
+        wifiServer.stop()
+        bluetoothManager.stopServer()
+    }
+}

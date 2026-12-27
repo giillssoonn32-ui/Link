@@ -1,0 +1,6 @@
+{
+  "name": "ResgateLink",
+  "description": "Recupere fotos, vídeos, documentos e lista de aplicativos entre dois celulares via Wi-Fi ou Bluetooth, com guia passo a passo para tela danificada.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
