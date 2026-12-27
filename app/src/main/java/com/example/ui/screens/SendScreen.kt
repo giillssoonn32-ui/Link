@@ -32,7 +32,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.Bluetooth
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PlayArrow
@@ -67,6 +69,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.model.AuthorizedFolder
 import com.example.model.AuthorizedSession
 import com.example.model.DeviceRadioStatus
 import com.example.model.formatByteSize
@@ -84,7 +87,10 @@ fun SendScreen(
     radioStatus: DeviceRadioStatus,
     localEndpoints: List<NetworkEndpointInfo>,
     authorizedSessions: List<AuthorizedSession>,
+    authorizedFolders: List<AuthorizedFolder>,
     onRevokeSession: (String) -> Unit,
+    onAddAuthorizedFolder: (android.net.Uri) -> Unit,
+    onRemoveAuthorizedFolder: (String) -> Unit,
     onAddUris: (List<android.net.Uri>) -> Unit,
     onAddAppsManifest: () -> Unit,
     onRemoveFile: (String) -> Unit,
@@ -118,6 +124,12 @@ fun SendScreen(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) onAddUris(uris)
+    }
+
+    val folderTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) onAddAuthorizedFolder(uri)
     }
 
     val btPermissionLauncher = rememberLauncherForActivityResult(
@@ -421,10 +433,84 @@ fun SendScreen(
                 }
             }
 
+            // One-time persistent folder authorization (ideal for broken screens)
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f)),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Acesso automático às pastas (tela quebrada)",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Text(
+                            text = "Autorize pastas como DCIM, Download, Pictures ou Documents uma única vez. Depois, basta tocar em \"Aceitar\" no convite que o celular principal já abre tudo sozinho.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Button(
+                            onClick = { folderTreeLauncher.launch(null) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(54.dp)
+                                .testTag("sender_authorize_folder_button")
+                        ) {
+                            Icon(Icons.Outlined.CreateNewFolder, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Autorizar pasta inteira (1 vez)")
+                        }
+                        if (authorizedFolders.isNotEmpty()) {
+                            authorizedFolders.forEach { folder ->
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceContainer,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.Folder,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.secondary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Text(
+                                            text = folder.displayName,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            modifier = Modifier.weight(1f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        IconButton(
+                                            onClick = { onRemoveAuthorizedFolder(folder.id) },
+                                            modifier = Modifier.testTag("sender_remove_folder_${folder.id}")
+                                        ) {
+                                            Icon(
+                                                Icons.Outlined.DeleteOutline,
+                                                contentDescription = "Remover pasta autorizada",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Pickers (Play Policy compliant)
             item {
                 SectionHeader(
-                    title = "Adicionar para resgate",
+                    title = "Ou adicionar arquivos avulsos",
                     subtitle = "Usa seletor nativo do Android sem permissões invasivas"
                 )
             }

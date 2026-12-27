@@ -3,6 +3,7 @@ package com.example.network
 import com.example.data.RecoveryRepository
 import com.example.data.SaveResult
 import com.example.model.InviteStatus
+import com.example.model.RemoteBrowseResult
 import com.example.model.RemoteFileItem
 import com.example.model.RemoteManifest
 import kotlinx.coroutines.Dispatchers
@@ -92,6 +93,32 @@ class TransferProtocolClient(
         }
     }
 
+    suspend fun browseRemote(
+        host: String,
+        port: Int,
+        pin: String = "",
+        token: String? = null,
+        folderId: String = "",
+        documentId: String = ""
+    ): Result<RemoteBrowseResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val authQuery = buildAuthQuery(pin, token)
+            val encFolder = URLEncoder.encode(folderId, "UTF-8")
+            val encDoc = URLEncoder.encode(documentId, "UTF-8")
+            val url = "http://${host.trim()}:$port/api/browse?$authQuery&folderId=$encFolder&docId=$encDoc"
+            val request = Request.Builder().url(url).get().build()
+            client.newCall(request).execute().use { response ->
+                when (response.code) {
+                    403 -> error("Acesso negado. Envie um novo convite ou confira o PIN.")
+                    !in 200..299 -> error("Servidor respondeu com erro (${response.code}).")
+                }
+                val body = response.body?.string().orEmpty()
+                if (body.isBlank()) error("Resposta de pasta vazia ou inválida.")
+                RemoteBrowseResult.fromJson(body)
+            }
+        }
+    }
+
     suspend fun downloadFile(
         host: String,
         port: Int,
@@ -102,7 +129,8 @@ class TransferProtocolClient(
     ): Result<Pair<SaveResult, Boolean>> = withContext(Dispatchers.IO) {
         runCatching {
             val authQuery = buildAuthQuery(pin, token)
-            val url = "http://${host.trim()}:$port/api/file/${item.id}?$authQuery"
+            val encId = URLEncoder.encode(item.id, "UTF-8").replace("+", "%20")
+            val url = "http://${host.trim()}:$port/api/file/$encId?$authQuery"
             val request = Request.Builder().url(url).get().build()
             val startTime = System.currentTimeMillis()
             client.newCall(request).execute().use { response ->

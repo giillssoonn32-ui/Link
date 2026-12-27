@@ -40,8 +40,11 @@ import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.Wifi
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Headphones
 import androidx.compose.material.icons.outlined.Smartphone
 import androidx.compose.material3.LinearProgressIndicator
@@ -77,8 +80,10 @@ import com.example.model.DeviceRadioStatus
 import com.example.model.DiscoveredWifiPeer
 import com.example.model.FileCategory
 import com.example.model.PairedBluetoothPeer
+import com.example.model.RemoteBrowseEntry
 import com.example.model.TransportProtocol
 import com.example.model.formatByteSize
+import com.example.ui.FolderBreadcrumb
 import com.example.ui.ReceiverUiState
 import com.example.ui.components.ActiveTransferCard
 import com.example.ui.components.CategoryIcon
@@ -114,6 +119,9 @@ fun ReceiveScreen(
     onRefreshRadios: () -> Unit,
     onRefreshRemoteList: () -> Unit,
     onDisconnect: () -> Unit,
+    onOpenRemoteFolder: (RemoteBrowseEntry) -> Unit,
+    onNavigateBrowseUp: () -> Unit,
+    onNavigateBrowseCrumb: (Int) -> Unit,
     onSetCategoryFilter: (FileCategory?) -> Unit,
     onToggleFile: (String) -> Unit,
     onSelectAllVisible: () -> Unit,
@@ -213,6 +221,10 @@ fun ReceiveScreen(
 
             val manifest = state.remoteManifest
             if (manifest != null && state.connectedProtocol != null) {
+                val remoteFolders = state.browseEntries.filter { it.isDirectory }
+                val remoteFiles = state.browseEntries.filterNot { it.isDirectory }
+                val breadcrumbs = state.browseBreadcrumbs.ifEmpty { listOf(FolderBreadcrumb("Início", "", "")) }
+
                 item {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)),
@@ -232,22 +244,22 @@ fun ReceiveScreen(
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Text(
-                                    text = "${manifest.items.size} arquivo(s) · Android ${manifest.androidVersion.ifBlank { "?" }}",
+                                    text = "${remoteFolders.size} pasta(s) · ${remoteFiles.size} arquivo(s) aqui",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                             IconButton(
                                 onClick = onRefreshRemoteList,
-                                enabled = !state.isConnecting,
+                                enabled = !state.isConnecting && !state.isBrowsingFolders,
                                 modifier = Modifier.testTag("receive_refresh_remote_button")
                             ) {
-                                if (state.isConnecting) {
+                                if (state.isConnecting || state.isBrowsingFolders) {
                                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                                 } else {
                                     Icon(
                                         Icons.Outlined.Refresh,
-                                        contentDescription = "Atualizar lista do celular secundário",
+                                        contentDescription = "Atualizar pasta atual",
                                         tint = MaterialTheme.colorScheme.primary
                                     )
                                 }
@@ -264,43 +276,148 @@ fun ReceiveScreen(
                     }
                 }
 
+                // Breadcrumbs navigation bar
                 item {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        item {
-                            FilterChip(
-                                selected = state.categoryFilter == null,
-                                onClick = { onSetCategoryFilter(null) },
-                                label = { Text("Todos (${manifest.items.size})") },
-                                modifier = Modifier.testTag("filter_all_chip")
-                            )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (breadcrumbs.size > 1) {
+                            IconButton(
+                                onClick = onNavigateBrowseUp,
+                                modifier = Modifier.testTag("receive_browse_up_button")
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Outlined.ArrowBack,
+                                    contentDescription = "Voltar uma pasta"
+                                )
+                            }
                         }
-                        items(FileCategory.entries) { cat ->
-                            val count = manifest.items.count { it.category == cat }
-                            if (count > 0) {
+                        LazyRow(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            items(breadcrumbs.size) { index ->
+                                val crumb = breadcrumbs[index]
+                                val isCurrent = index == breadcrumbs.lastIndex
                                 FilterChip(
-                                    selected = state.categoryFilter == cat,
-                                    onClick = { onSetCategoryFilter(cat) },
-                                    label = { Text("${cat.label} ($count)") },
-                                    modifier = Modifier.testTag("filter_${cat.name.lowercase()}_chip")
+                                    selected = isCurrent,
+                                    onClick = { if (!isCurrent) onNavigateBrowseCrumb(index) },
+                                    label = { Text(crumb.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    modifier = Modifier.testTag("breadcrumb_$index")
+                                )
+                                if (!isCurrent) {
+                                    Icon(
+                                        Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (state.isBrowsingFolders) {
+                    item { LinearProgressIndicator(modifier = Modifier.fillMaxWidth()) }
+                }
+
+                // Remote Folders section
+                if (remoteFolders.isNotEmpty()) {
+                    items(remoteFolders, key = { it.id }) { folder ->
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.3f)),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("remote_folder_${folder.id}")
+                                .clickable(enabled = !state.isBrowsingFolders) { onOpenRemoteFolder(folder) }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(
+                                    Icons.Outlined.Folder,
+                                    contentDescription = "Pasta",
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.size(26.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = folder.name,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "Toque para abrir a pasta",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Icon(
+                                    Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
                     }
                 }
 
-                val filtered = manifest.items.filter {
+                if (remoteFolders.isEmpty() && breadcrumbs.size == 1) {
+                    item {
+                        MessageBanner(
+                            text = "Nenhuma pasta inteira autorizada no outro celular ainda. Lá em Compartilhar, toque em \"Autorizar pasta inteira (1 vez)\" (ex.: DCIM ou Download) — depois basta aceitar o convite.",
+                            isError = false
+                        )
+                    }
+                }
+
+                if (remoteFiles.isNotEmpty()) {
+                    item {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            item {
+                                FilterChip(
+                                    selected = state.categoryFilter == null,
+                                    onClick = { onSetCategoryFilter(null) },
+                                    label = { Text("Todos (${remoteFiles.size})") },
+                                    modifier = Modifier.testTag("filter_all_chip")
+                                )
+                            }
+                            items(FileCategory.entries) { cat ->
+                                val count = remoteFiles.count { it.category == cat }
+                                if (count > 0) {
+                                    FilterChip(
+                                        selected = state.categoryFilter == cat,
+                                        onClick = { onSetCategoryFilter(cat) },
+                                        label = { Text("${cat.label} ($count)") },
+                                        modifier = Modifier.testTag("filter_${cat.name.lowercase()}_chip")
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val filtered = remoteFiles.filter {
                     state.categoryFilter == null || it.category == state.categoryFilter
                 }
 
-                if (filtered.isEmpty()) {
+                if (remoteFolders.isEmpty() && filtered.isEmpty()) {
                     item {
                         IllustratedEmptyCard(
                             drawableRes = R.drawable.img_empty_devices_1798337282435,
-                            title = "Nenhum arquivo compartilhado ainda",
-                            description = "No celular secundário, adicione fotos, vídeos, arquivos ou gere a lista de apps e toque em atualizar."
+                            title = "Esta pasta está vazia",
+                            description = "Toque em Atualizar ou volte para abrir outra pasta do aparelho secundário."
                         )
                     }
-                } else {
+                } else if (filtered.isNotEmpty() || state.selectedFileIds.isNotEmpty()) {
                     item {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(
@@ -310,6 +427,7 @@ fun ReceiveScreen(
                             ) {
                                 OutlinedButton(
                                     onClick = onSelectAllVisible,
+                                    enabled = filtered.isNotEmpty(),
                                     modifier = Modifier.testTag("receive_select_all_button")
                                 ) {
                                     Icon(Icons.Outlined.SelectAll, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -329,7 +447,7 @@ fun ReceiveScreen(
                                     Text("Baixar ${state.selectedFileIds.size}$sizeLabel")
                                 }
                             }
-                            if (state.connectedProtocol == TransportProtocol.WIFI && manifest.items.size >= 2) {
+                            if (state.connectedProtocol == TransportProtocol.WIFI && remoteFiles.size >= 2) {
                                 val zipSelected = state.selectedFileIds.size >= 2
                                 OutlinedButton(
                                     onClick = if (zipSelected) onDownloadSelectedZip else onDownloadAllZip,
@@ -343,7 +461,7 @@ fun ReceiveScreen(
                                     Spacer(Modifier.width(8.dp))
                                     Text(
                                         if (zipSelected) "Compactar e baixar ${state.selectedFileIds.size} selecionados (.ZIP)"
-                                        else "Baixar todos os ${manifest.items.size} arquivos em um .ZIP"
+                                        else "Baixar todos os ${remoteFiles.size} arquivos em um .ZIP"
                                     )
                                 }
                             }
@@ -389,13 +507,14 @@ fun ReceiveScreen(
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = file.displayName,
+                                        text = file.name,
                                         style = MaterialTheme.typography.titleSmall,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    val sizeLabel = if (file.sizeBytes > 0L) formatByteSize(file.sizeBytes) else "Gerado ao baixar"
                                     Text(
-                                        text = "${file.category.label} · ${formatByteSize(file.sizeBytes)}",
+                                        text = "${file.category.label} · $sizeLabel",
                                         style = MaterialTheme.typography.bodySmall,
                                         fontFamily = MonoFontFamily,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant

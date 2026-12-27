@@ -30,6 +30,7 @@ import java.util.zip.ZipOutputStream
 
 class TransferProtocolServer(
     private val repository: RecoveryRepository,
+    private val browseProvider: RemoteBrowseProvider,
     private val inviteCoordinator: InviteCoordinator,
     private val scope: CoroutineScope,
     private val onEvent: (String) -> Unit,
@@ -105,7 +106,7 @@ class TransferProtocolServer(
         return runCatching { ServerSocket(0) }.getOrNull()
     }
 
-    private fun handleClient(socket: Socket) {
+    private suspend fun handleClient(socket: Socket) {
         socket.use { s ->
             s.soTimeout = 30_000
             val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
@@ -226,18 +227,34 @@ class TransferProtocolServer(
                     sendText(out, 200, "OK", "application/json; charset=utf-8", manifest.toJson().toString())
                 }
 
+                path == "/api/browse" -> {
+                    if (!isAuthorized) {
+                        sendText(out, 403, "Forbidden", "application/json; charset=utf-8", """{"error":"Convite não aceito ou PIN inválido"}""")
+                        return
+                    }
+                    val folderId = query["folderId"].orEmpty()
+                    val docId = query["docId"].orEmpty()
+                    val result = browseProvider.buildBrowseResult(
+                        folderId = folderId,
+                        documentId = docId,
+                        sharedFiles = sharedFiles.toList()
+                    )
+                    onEvent("Pasta consultada via Wi-Fi: ${result.currentTitle} (${result.entries.size} item(ns)).")
+                    sendText(out, 200, "OK", "application/json; charset=utf-8", result.toJson().toString())
+                }
+
                 path.startsWith("/api/file/") -> {
                     if (!isAuthorized) {
                         sendText(out, 403, "Forbidden", "text/plain; charset=utf-8", "Acesso não autorizado")
                         return
                     }
-                    val fileId = path.removePrefix("/api/file/")
-                    val target = sharedFiles.firstOrNull { it.id == fileId }
-                    if (target == null) {
+                    val fileId = URLDecoder.decode(path.removePrefix("/api/file/"), "UTF-8")
+                    val resolved = browseProvider.openRemoteFile(fileId, sharedFiles.toList())
+                    if (resolved == null) {
                         sendText(out, 404, "Not Found", "text/plain; charset=utf-8", "Arquivo não encontrado")
                         return
                     }
-                    streamFile(out, target, method == "HEAD")
+                    streamResolvedFile(out, resolved, method == "HEAD")
                 }
 
                 path == "/api/archive.zip" -> {
@@ -328,13 +345,12 @@ class TransferProtocolServer(
         }
     }
 
-    private fun streamFile(out: BufferedOutputStream, file: LocalSharedFile, headOnly: Boolean) {
-        val stream = repository.openSharedFileStream(file)
-        if (stream == null) {
-            sendText(out, 500, "Internal Server Error", "text/plain; charset=utf-8", "Falha ao abrir arquivo.")
-            return
-        }
-        stream.use { input ->
+    private fun streamResolvedFile(
+        out: BufferedOutputStream,
+        file: com.example.data.AuthorizedDocumentStream,
+        headOnly: Boolean
+    ) {
+        file.stream.use { input ->
             val encodedName = URLEncoder.encode(file.displayName, "UTF-8").replace("+", "%20")
             val headers = buildString {
                 append("HTTP/1.1 200 OK\r\n")

@@ -127,6 +127,7 @@ fun NexoLocalApp(
     val appsReportError by vm.appsReportError.collectAsStateWithLifecycle()
     val pendingInvites by vm.pendingInvites.collectAsStateWithLifecycle()
     val authorizedSessions by vm.authorizedSessions.collectAsStateWithLifecycle()
+    val authorizedFolders by vm.authorizedFolders.collectAsStateWithLifecycle()
 
     val topInvite = pendingInvites.firstOrNull()
     LaunchedEffect(topInvite?.requestId) {
@@ -297,6 +298,9 @@ fun NexoLocalApp(
                                 onRefreshRadios = vm::refreshDiagnostics,
                                 onRefreshRemoteList = vm::refreshRemoteManifest,
                                 onDisconnect = vm::disconnectPeer,
+                                onOpenRemoteFolder = vm::openRemoteFolder,
+                                onNavigateBrowseUp = vm::navigateBrowseUp,
+                                onNavigateBrowseCrumb = vm::navigateBrowseToBreadcrumb,
                                 onSetCategoryFilter = vm::setCategoryFilter,
                                 onToggleFile = vm::toggleFileSelection,
                                 onSelectAllVisible = vm::selectAllVisibleFiles,
@@ -313,7 +317,10 @@ fun NexoLocalApp(
                                 radioStatus = radioStatus,
                                 localEndpoints = localEndpoints,
                                 authorizedSessions = authorizedSessions,
+                                authorizedFolders = authorizedFolders,
                                 onRevokeSession = vm::revokeAuthorizedSession,
+                                onAddAuthorizedFolder = vm::addAuthorizedFolder,
+                                onRemoveAuthorizedFolder = vm::removeAuthorizedFolder,
                                 onAddUris = { uris -> vm.addSharedUris(uris) },
                                 onAddAppsManifest = vm::addInstalledAppsManifest,
                                 onRemoveFile = vm::removeSharedFile,

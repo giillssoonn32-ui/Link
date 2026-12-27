@@ -14,6 +14,7 @@ import com.example.data.SaveResult
 import com.example.model.InviteStatus
 import com.example.model.LocalSharedFile
 import com.example.model.PairedBluetoothPeer
+import com.example.model.RemoteBrowseResult
 import com.example.model.RemoteFileItem
 import com.example.model.RemoteManifest
 import com.example.model.TransportProtocol
@@ -34,6 +35,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 class BluetoothTransferManager(
     private val context: Context,
     private val repository: RecoveryRepository,
+    private val browseProvider: RemoteBrowseProvider,
     private val inviteCoordinator: InviteCoordinator,
     private val scope: CoroutineScope,
     private val onServerEvent: (String) -> Unit
@@ -238,6 +240,29 @@ class BluetoothTransferManager(
                     onServerEvent("Lista enviada via Bluetooth (${sharedFiles.size} item(ns)).")
                 }
 
+                "BROWSE" -> {
+                    val cred = parts.getOrNull(1).orEmpty()
+                    val tail = parts.getOrNull(2).orEmpty()
+                    if (!isCredentialValid(cred)) {
+                        output.writeUTF("ERR")
+                        output.writeUTF("Convite não aceito ou PIN inválido.")
+                        output.flush()
+                        return
+                    }
+                    val folderId = tail.substringBefore("|")
+                    val docId = tail.substringAfter("|", "")
+                    val result = browseProvider.buildBrowseResult(
+                        folderId = folderId,
+                        documentId = docId,
+                        sharedFiles = sharedFiles.toList()
+                    )
+                    output.writeUTF("OK")
+                    writeUtf8Frame(output, result.toJson().toString())
+                    output.flush()
+                    delay(120L)
+                    onServerEvent("Pasta aberta via BT: ${result.currentTitle} (${result.entries.size} item(ns)).")
+                }
+
                 "GET" -> {
                     val cred = parts.getOrNull(1).orEmpty()
                     val fileId = parts.getOrNull(2).orEmpty()
@@ -247,25 +272,18 @@ class BluetoothTransferManager(
                         output.flush()
                         return
                     }
-                    val target = sharedFiles.firstOrNull { it.id == fileId }
-                    if (target == null) {
+                    val resolved = browseProvider.openRemoteFile(fileId, sharedFiles.toList())
+                    if (resolved == null) {
                         output.writeUTF("ERR")
-                        output.writeUTF("Arquivo não encontrado.")
+                        output.writeUTF("Arquivo não encontrado ou sem permissão.")
                         output.flush()
                         return
                     }
-                    val stream = repository.openSharedFileStream(target)
-                    if (stream == null) {
-                        output.writeUTF("ERR")
-                        output.writeUTF("Falha ao abrir arquivo.")
-                        output.flush()
-                        return
-                    }
-                    stream.use { fileIn ->
+                    resolved.stream.use { fileIn ->
                         output.writeUTF("OK")
-                        output.writeLong(target.sizeBytes)
-                        output.writeUTF(target.mimeType)
-                        output.writeUTF(target.sha256)
+                        output.writeLong(resolved.sizeBytes)
+                        output.writeUTF(resolved.mimeType)
+                        output.writeUTF(resolved.sha256)
                         val buf = ByteArray(16 * 1024)
                         var sent = 0L
                         while (true) {
@@ -275,11 +293,25 @@ class BluetoothTransferManager(
                             sent += r
                         }
                         output.flush()
-                        onServerEvent("Enviado via BT: ${target.displayName} (${formatByteSize(sent)})")
+                        onServerEvent("Enviado via BT: ${resolved.displayName} (${formatByteSize(sent)})")
                     }
                 }
             }
         }
+    }
+
+    private fun writeUtf8Frame(out: DataOutputStream, text: String) {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        out.writeInt(bytes.size)
+        out.write(bytes)
+    }
+
+    private fun readUtf8Frame(input: DataInputStream): String {
+        val length = input.readInt()
+        require(length in 0..(20 * 1024 * 1024)) { "Resposta de pasta inválida." }
+        val bytes = ByteArray(length)
+        input.readFully(bytes)
+        return String(bytes, Charsets.UTF_8)
     }
 
     @SuppressLint("MissingPermission")
@@ -372,6 +404,35 @@ class BluetoothTransferManager(
                 }
             }
         }
+
+    @SuppressLint("MissingPermission")
+    suspend fun browseRemote(
+        deviceAddress: String,
+        credential: String,
+        folderId: String = "",
+        documentId: String = ""
+    ): Result<RemoteBrowseResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!NetworkDiagnostics.hasBluetoothConnectPermission(context)) {
+                error("Permissão de Bluetooth necessária.")
+            }
+            val adapter = bluetoothAdapter ?: error("Bluetooth indisponível.")
+            if (!adapter.isEnabled) error("Ative o Bluetooth dos dois celulares e tente novamente.")
+            val device = adapter.getRemoteDevice(deviceAddress)
+            val socket = connectRfcommSocket(adapter, device)
+            socket.use { s ->
+                val output = DataOutputStream(s.outputStream)
+                val input = DataInputStream(s.inputStream)
+                output.writeUTF("BROWSE:${credential.trim()}:$folderId|$documentId")
+                output.flush()
+                val status = input.readUTF()
+                if (status != "OK") {
+                    error(runCatching { input.readUTF() }.getOrDefault("Falha ao abrir pasta via Bluetooth."))
+                }
+                RemoteBrowseResult.fromJson(readUtf8Frame(input))
+            }
+        }
+    }
 
     @SuppressLint("MissingPermission")
     suspend fun downloadFile(

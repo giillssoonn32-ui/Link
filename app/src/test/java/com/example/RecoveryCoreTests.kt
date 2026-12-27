@@ -188,4 +188,56 @@ class RecoveryCoreTests {
         assertTrue(msg.contains("Iniciar BT"))
         assertTrue(!msg.contains("read ret: -1"))
     }
+
+    @Test
+    fun remoteBrowseResult_roundTripsFoldersAndFilesJson() {
+        val original = com.example.model.RemoteBrowseResult(
+            deviceName = "Samsung SM-M526B",
+            androidVersion = "13",
+            folderId = "fld_1234",
+            documentId = "primary:DCIM",
+            currentTitle = "DCIM",
+            entries = listOf(
+                com.example.model.RemoteBrowseEntry(
+                    id = "dir:fld_1234:primary:DCIM/Camera",
+                    name = "Camera",
+                    isDirectory = true,
+                    mimeType = "vnd.android.document/directory",
+                    sizeBytes = 0L,
+                    category = FileCategory.DOCUMENT,
+                    folderId = "fld_1234",
+                    documentId = "primary:DCIM/Camera"
+                ),
+                com.example.model.RemoteBrowseEntry(
+                    id = "doc:fld_1234:YWJj",
+                    name = "Férias_M52.jpg",
+                    isDirectory = false,
+                    mimeType = "image/jpeg",
+                    sizeBytes = 3_145_728L,
+                    category = FileCategory.PHOTO,
+                    folderId = "fld_1234",
+                    documentId = "primary:DCIM/Férias_M52.jpg"
+                )
+            )
+        )
+        val parsed = com.example.model.RemoteBrowseResult.fromJson(original.toJson().toString())
+        assertEquals("Samsung SM-M526B", parsed.deviceName)
+        assertEquals("DCIM", parsed.currentTitle)
+        assertEquals(2, parsed.entries.size)
+        assertTrue(parsed.entries[0].isDirectory)
+        assertEquals("Camera", parsed.entries[0].name)
+        assertEquals("Férias_M52.jpg", parsed.entries[1].name)
+        assertEquals(FileCategory.PHOTO, parsed.entries[1].category)
+    }
+
+    @Test
+    fun authorizedFolderStore_encodesDocIdsAndExtractsFriendlyNames() {
+        assertEquals("DCIM", com.example.data.AuthorizedFolderStore.friendlyFolderName("primary:DCIM"))
+        assertEquals("com.whatsapp", com.example.data.AuthorizedFolderStore.friendlyFolderName("primary:Android/media/com.whatsapp"))
+
+        val encoded = com.example.data.AuthorizedFolderStore.encodeDocId("fld_abc123", "primary:DCIM/Camera/IMG_2026.jpg")
+        val decoded = com.example.data.AuthorizedFolderStore.decodeDocId(encoded)
+        assertEquals("fld_abc123" to "primary:DCIM/Camera/IMG_2026.jpg", decoded)
+        assertEquals(null, com.example.data.AuthorizedFolderStore.decodeDocId("regular_id"))
+    }
 }

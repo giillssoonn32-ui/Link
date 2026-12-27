@@ -104,6 +104,104 @@ data class RemoteManifest(
     }
 }
 
+data class AuthorizedFolder(
+    val id: String,
+    val displayName: String,
+    val treeUri: String
+)
+
+data class RemoteBrowseEntry(
+    val id: String,
+    val name: String,
+    val isDirectory: Boolean,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val category: FileCategory,
+    val folderId: String = "",
+    val documentId: String = "",
+    val sha256: String = ""
+) {
+    fun toRemoteFileItem(): RemoteFileItem = RemoteFileItem(
+        id = id,
+        displayName = name,
+        mimeType = mimeType,
+        sizeBytes = sizeBytes,
+        category = category,
+        sha256 = sha256
+    )
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("name", name)
+        put("isDirectory", isDirectory)
+        put("mimeType", mimeType)
+        put("sizeBytes", sizeBytes)
+        put("category", category.name)
+        put("folderId", folderId)
+        put("documentId", documentId)
+        put("sha256", sha256)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): RemoteBrowseEntry {
+            val categoryName = obj.optString("category", FileCategory.DOCUMENT.name)
+            val category = FileCategory.entries.firstOrNull { it.name == categoryName }
+                ?: FileCategory.DOCUMENT
+            return RemoteBrowseEntry(
+                id = obj.optString("id", ""),
+                name = obj.optString("name", "Arquivo"),
+                isDirectory = obj.optBoolean("isDirectory", false),
+                mimeType = obj.optString("mimeType", "application/octet-stream"),
+                sizeBytes = obj.optLong("sizeBytes", 0L),
+                category = category,
+                folderId = obj.optString("folderId", ""),
+                documentId = obj.optString("documentId", ""),
+                sha256 = obj.optString("sha256", "")
+            )
+        }
+    }
+}
+
+data class RemoteBrowseResult(
+    val deviceName: String,
+    val androidVersion: String,
+    val folderId: String,
+    val documentId: String,
+    val currentTitle: String,
+    val entries: List<RemoteBrowseEntry>
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("deviceName", deviceName)
+        put("androidVersion", androidVersion)
+        put("folderId", folderId)
+        put("documentId", documentId)
+        put("currentTitle", currentTitle)
+        put("entries", JSONArray().apply {
+            entries.forEach { put(it.toJson()) }
+        })
+    }
+
+    companion object {
+        fun fromJson(raw: String): RemoteBrowseResult {
+            val obj = JSONObject(raw)
+            val arr = obj.optJSONArray("entries") ?: JSONArray()
+            val list = buildList {
+                for (i in 0 until arr.length()) {
+                    add(RemoteBrowseEntry.fromJson(arr.getJSONObject(i)))
+                }
+            }
+            return RemoteBrowseResult(
+                deviceName = obj.optString("deviceName", "Dispositivo Android"),
+                androidVersion = obj.optString("androidVersion", ""),
+                folderId = obj.optString("folderId", ""),
+                documentId = obj.optString("documentId", ""),
+                currentTitle = obj.optString("currentTitle", "Início"),
+                entries = list
+            )
+        }
+    }
+}
+
 data class InstalledAppEntry(
     val appName: String,
     val packageName: String,

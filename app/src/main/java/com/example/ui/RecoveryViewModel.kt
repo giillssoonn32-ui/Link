@@ -5,11 +5,13 @@ import android.net.Uri
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.AuthorizedFolderStore
 import com.example.data.RecoveryRepository
 import com.example.data.local.RecoveryDatabase
 import com.example.data.local.SavedPeerEntity
 import com.example.data.local.TransferRecord
 import com.example.model.ActiveTransfer
+import com.example.model.AuthorizedFolder
 import com.example.model.AuthorizedSession
 import com.example.model.ConnectionInvite
 import com.example.model.DeviceRadioStatus
@@ -21,6 +23,7 @@ import com.example.model.LocalSharedFile
 import com.example.model.PairedBluetoothPeer
 import com.example.model.ProbeResult
 import com.example.model.RecoveredAppsReport
+import com.example.model.RemoteBrowseEntry
 import com.example.model.RemoteFileItem
 import com.example.model.RemoteManifest
 import com.example.model.TransferStatus
@@ -30,6 +33,7 @@ import com.example.network.InviteCoordinator
 import com.example.network.NetworkDiagnostics
 import com.example.network.NetworkEndpointInfo
 import com.example.network.NsdHelper
+import com.example.network.RemoteBrowseProvider
 import com.example.network.TransferProtocolClient
 import com.example.network.TransferProtocolServer
 import kotlinx.coroutines.CancellationException
@@ -46,6 +50,12 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlin.random.Random
 
+data class FolderBreadcrumb(
+    val title: String,
+    val folderId: String,
+    val documentId: String
+)
+
 data class ReceiverUiState(
     val protocol: TransportProtocol = TransportProtocol.WIFI,
     val manualHost: String = "",
@@ -61,7 +71,11 @@ data class ReceiverUiState(
     val connectedAddress: String? = null,
     val connectedProtocol: TransportProtocol? = null,
     val remoteManifest: RemoteManifest? = null,
+    val browseBreadcrumbs: List<FolderBreadcrumb> = emptyList(),
+    val browseEntries: List<RemoteBrowseEntry> = emptyList(),
+    val isBrowsingFolders: Boolean = false,
     val selectedFileIds: Set<String> = emptySet(),
+    val selectedFileItems: Map<String, RemoteFileItem> = emptyMap(),
     val activeTransfers: List<ActiveTransfer> = emptyList(),
     val categoryFilter: FileCategory? = null,
     val errorMessage: String? = null,
@@ -76,7 +90,11 @@ data class ReceiverUiState(
             it.status == TransferStatus.FAILED || it.status == TransferStatus.CANCELLED
         }
     val selectedTotalBytes: Long
-        get() = remoteManifest?.items?.filter { it.id in selectedFileIds }?.sumOf { it.sizeBytes } ?: 0L
+        get() = if (selectedFileItems.isNotEmpty()) {
+            selectedFileItems.values.sumOf { it.sizeBytes }
+        } else {
+            remoteManifest?.items?.filter { it.id in selectedFileIds }?.sumOf { it.sizeBytes } ?: 0L
+        }
 }
 
 data class SenderUiState(
@@ -108,13 +126,18 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
 
     private val database = RecoveryDatabase.getInstance(application)
     private val repository = RecoveryRepository(application, database.recoveryDao())
+    private val folderStore = AuthorizedFolderStore(application)
+    private val browseProvider = RemoteBrowseProvider(repository, folderStore)
     private val wifiClient = TransferProtocolClient(repository)
     private val nsdHelper = NsdHelper(application)
 
     private val inviteCoordinator = InviteCoordinator()
 
+    val authorizedFolders: StateFlow<List<AuthorizedFolder>> = folderStore.folders
+
     private val wifiServer = TransferProtocolServer(
         repository = repository,
+        browseProvider = browseProvider,
         inviteCoordinator = inviteCoordinator,
         scope = viewModelScope,
         onEvent = ::appendServerEvent,
@@ -132,6 +155,7 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
     private val bluetoothManager = BluetoothTransferManager(
         context = application,
         repository = repository,
+        browseProvider = browseProvider,
         inviteCoordinator = inviteCoordinator,
         scope = viewModelScope,
         onServerEvent = ::appendServerEvent
@@ -386,38 +410,16 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
                     when (statusRes?.status) {
                         InviteStatus.ACCEPTED -> {
                             val token = statusRes.token
-                            val manifestRes = wifiClient.fetchManifest(host, port, token = token)
-                            manifestRes.onSuccess { manifest ->
-                                repository.savePeer(
-                                    addressKey = "$host:$port",
-                                    label = manifest.deviceName,
-                                    protocol = TransportProtocol.WIFI,
-                                    host = host,
-                                    port = port
-                                )
-                                _receiverState.update {
-                                    it.copy(
-                                        isAwaitingInviteApproval = false,
-                                        activeInviteRequestId = null,
-                                        pendingInviteTarget = null,
-                                        sessionToken = token,
-                                        connectedPeerLabel = manifest.deviceName,
-                                        connectedAddress = "$host:$port",
-                                        connectedProtocol = TransportProtocol.WIFI,
-                                        remoteManifest = manifest,
-                                        selectedFileIds = emptySet(),
-                                        infoMessage = "Convite aceito! Conectado a ${manifest.deviceName}."
-                                    )
-                                }
-                            }.onFailure { err ->
-                                _receiverState.update {
-                                    it.copy(
-                                        isAwaitingInviteApproval = false,
-                                        activeInviteRequestId = null,
-                                        errorMessage = err.message ?: "Aceito, mas falhou ao listar arquivos."
-                                    )
-                                }
-                            }
+                            onConnectionAuthorized(
+                                protocol = TransportProtocol.WIFI,
+                                host = host,
+                                port = port,
+                                peerAddress = "$host:$port",
+                                fallbackLabel = host,
+                                pin = "",
+                                token = token,
+                                successMessagePrefix = "Convite aceito!"
+                            )
                             return@launch
                         }
 
@@ -493,38 +495,16 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
                 when (res.status) {
                     InviteStatus.ACCEPTED -> {
                         val token = res.token.orEmpty()
-                        val manifestRes = bluetoothManager.fetchManifest(peer.address, token)
-                        manifestRes.onSuccess { manifest ->
-                            repository.savePeer(
-                                addressKey = peer.address,
-                                label = peer.name,
-                                protocol = TransportProtocol.BLUETOOTH,
-                                host = peer.address,
-                                port = 0
-                            )
-                            _receiverState.update {
-                                it.copy(
-                                    isAwaitingInviteApproval = false,
-                                    activeInviteRequestId = null,
-                                    pendingInviteTarget = null,
-                                    sessionToken = token,
-                                    connectedPeerLabel = manifest.deviceName.ifBlank { peer.name },
-                                    connectedAddress = peer.address,
-                                    connectedProtocol = TransportProtocol.BLUETOOTH,
-                                    remoteManifest = manifest,
-                                    selectedFileIds = emptySet(),
-                                    infoMessage = "Convite Bluetooth aceito por ${peer.name}!"
-                                )
-                            }
-                        }.onFailure { err ->
-                            _receiverState.update {
-                                it.copy(
-                                    isAwaitingInviteApproval = false,
-                                    activeInviteRequestId = null,
-                                    errorMessage = err.message ?: "Falha ao carregar lista via Bluetooth."
-                                )
-                            }
-                        }
+                        onConnectionAuthorized(
+                            protocol = TransportProtocol.BLUETOOTH,
+                            host = peer.address,
+                            port = 0,
+                            peerAddress = peer.address,
+                            fallbackLabel = peer.name,
+                            pin = "",
+                            token = token,
+                            successMessagePrefix = "Convite Bluetooth aceito!"
+                        )
                     }
 
                     InviteStatus.DECLINED -> _receiverState.update {
@@ -586,6 +566,216 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
         appendServerEvent("Acesso de dispositivo autorizado revogado.")
     }
 
+    private suspend fun onConnectionAuthorized(
+        protocol: TransportProtocol,
+        host: String,
+        port: Int,
+        peerAddress: String,
+        fallbackLabel: String,
+        pin: String,
+        token: String?,
+        successMessagePrefix: String
+    ) {
+        val browseRes = if (protocol == TransportProtocol.WIFI) {
+            wifiClient.browseRemote(host, port, pin = pin, token = token, folderId = "", documentId = "")
+        } else {
+            bluetoothManager.browseRemote(peerAddress, token ?: pin, folderId = "", documentId = "")
+        }
+
+        if (browseRes.isSuccess) {
+            val res = browseRes.getOrThrow()
+            val label = res.deviceName.ifBlank { fallbackLabel }
+            repository.savePeer(
+                addressKey = peerAddress,
+                label = label,
+                protocol = protocol,
+                host = host,
+                port = port
+            )
+            val rootManifest = RemoteManifest(
+                deviceName = label,
+                deviceModel = "",
+                androidVersion = res.androidVersion,
+                items = res.entries.filterNot { it.isDirectory }.map { it.toRemoteFileItem() }
+            )
+            val folderCount = res.entries.count { it.isDirectory }
+            val summary = if (folderCount > 0) {
+                "$successMessagePrefix $folderCount pasta(s) aberta(s) automaticamente em $label."
+            } else {
+                "$successMessagePrefix Conectado a $label."
+            }
+            _receiverState.update {
+                it.copy(
+                    isConnecting = false,
+                    isAwaitingInviteApproval = false,
+                    activeInviteRequestId = null,
+                    pendingInviteTarget = null,
+                    sessionToken = token,
+                    connectedPeerLabel = label,
+                    connectedAddress = peerAddress,
+                    connectedProtocol = protocol,
+                    remoteManifest = rootManifest,
+                    browseBreadcrumbs = listOf(FolderBreadcrumb("Início", "", "")),
+                    browseEntries = res.entries,
+                    isBrowsingFolders = false,
+                    selectedFileIds = emptySet(),
+                    selectedFileItems = emptyMap(),
+                    infoMessage = summary
+                )
+            }
+            return
+        }
+
+        // Backward compatibility fallback for older peers that only implement LIST / /api/manifest
+        val manifestRes = if (protocol == TransportProtocol.WIFI) {
+            wifiClient.fetchManifest(host, port, pin = pin, token = token)
+        } else {
+            bluetoothManager.fetchManifest(peerAddress, token ?: pin)
+        }
+        manifestRes.onSuccess { manifest ->
+            val label = manifest.deviceName.ifBlank { fallbackLabel }
+            repository.savePeer(
+                addressKey = peerAddress,
+                label = label,
+                protocol = protocol,
+                host = host,
+                port = port
+            )
+            val legacyEntries = manifest.items.map { item ->
+                RemoteBrowseEntry(
+                    id = item.id,
+                    name = item.displayName,
+                    isDirectory = false,
+                    mimeType = item.mimeType,
+                    sizeBytes = item.sizeBytes,
+                    category = item.category,
+                    sha256 = item.sha256
+                )
+            }
+            _receiverState.update {
+                it.copy(
+                    isConnecting = false,
+                    isAwaitingInviteApproval = false,
+                    activeInviteRequestId = null,
+                    pendingInviteTarget = null,
+                    sessionToken = token,
+                    connectedPeerLabel = label,
+                    connectedAddress = peerAddress,
+                    connectedProtocol = protocol,
+                    remoteManifest = manifest,
+                    browseBreadcrumbs = listOf(FolderBreadcrumb("Início", "", "")),
+                    browseEntries = legacyEntries,
+                    isBrowsingFolders = false,
+                    selectedFileIds = emptySet(),
+                    selectedFileItems = emptyMap(),
+                    infoMessage = "$successMessagePrefix Conectado a $label."
+                )
+            }
+        }.onFailure { err ->
+            _receiverState.update {
+                it.copy(
+                    isConnecting = false,
+                    isAwaitingInviteApproval = false,
+                    activeInviteRequestId = null,
+                    pendingInviteTarget = null,
+                    errorMessage = err.message ?: "Falha ao abrir pastas do outro celular."
+                )
+            }
+        }
+    }
+
+    fun openRemoteFolder(entry: RemoteBrowseEntry) {
+        if (!entry.isDirectory) return
+        val state = _receiverState.value
+        val protocol = state.connectedProtocol ?: return
+        val address = state.connectedAddress ?: return
+        val targetCrumb = FolderBreadcrumb(
+            title = entry.name,
+            folderId = entry.folderId,
+            documentId = entry.documentId
+        )
+        loadBrowseLocation(
+            protocol = protocol,
+            address = address,
+            pin = state.pin.trim(),
+            token = state.sessionToken,
+            folderId = targetCrumb.folderId,
+            documentId = targetCrumb.documentId,
+            nextBreadcrumbs = state.browseBreadcrumbs + targetCrumb
+        )
+    }
+
+    fun navigateBrowseUp() {
+        val state = _receiverState.value
+        if (state.browseBreadcrumbs.size <= 1) return
+        navigateBrowseToBreadcrumb(state.browseBreadcrumbs.lastIndex - 1)
+    }
+
+    fun navigateBrowseToBreadcrumb(index: Int) {
+        val state = _receiverState.value
+        val protocol = state.connectedProtocol ?: return
+        val address = state.connectedAddress ?: return
+        if (index !in state.browseBreadcrumbs.indices) return
+        val nextCrumbs = state.browseBreadcrumbs.take(index + 1)
+        val target = nextCrumbs.last()
+        loadBrowseLocation(
+            protocol = protocol,
+            address = address,
+            pin = state.pin.trim(),
+            token = state.sessionToken,
+            folderId = target.folderId,
+            documentId = target.documentId,
+            nextBreadcrumbs = nextCrumbs
+        )
+    }
+
+    private fun loadBrowseLocation(
+        protocol: TransportProtocol,
+        address: String,
+        pin: String,
+        token: String?,
+        folderId: String,
+        documentId: String,
+        nextBreadcrumbs: List<FolderBreadcrumb>
+    ) {
+        viewModelScope.launch {
+            _receiverState.update { it.copy(isBrowsingFolders = true, errorMessage = null) }
+            val result = if (protocol == TransportProtocol.WIFI) {
+                val host = address.substringBefore(":")
+                val port = address.substringAfter(":", TransferProtocolServer.DEFAULT_PORT.toString())
+                    .toIntOrNull() ?: TransferProtocolServer.DEFAULT_PORT
+                wifiClient.browseRemote(host, port, pin = pin, token = token, folderId = folderId, documentId = documentId)
+            } else {
+                bluetoothManager.browseRemote(address, token ?: pin, folderId = folderId, documentId = documentId)
+            }
+            result.onSuccess { res ->
+                val files = res.entries.filterNot { it.isDirectory }.map { it.toRemoteFileItem() }
+                _receiverState.update {
+                    it.copy(
+                        isConnecting = false,
+                        isBrowsingFolders = false,
+                        browseBreadcrumbs = nextBreadcrumbs,
+                        browseEntries = res.entries,
+                        remoteManifest = it.remoteManifest?.copy(items = files) ?: RemoteManifest(
+                            deviceName = res.deviceName,
+                            deviceModel = "",
+                            androidVersion = res.androidVersion,
+                            items = files
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _receiverState.update {
+                    it.copy(
+                        isConnecting = false,
+                        isBrowsingFolders = false,
+                        errorMessage = err.message ?: "Não foi possível abrir esta pasta."
+                    )
+                }
+            }
+        }
+    }
+
     fun connectWifi() {
         val state = _receiverState.value
         val host = state.manualHost.trim()
@@ -603,34 +793,16 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
 
         viewModelScope.launch {
             _receiverState.update { it.copy(isConnecting = true, errorMessage = null, infoMessage = null) }
-            val result = wifiClient.fetchManifest(host, port, pin)
-            result.onSuccess { manifest ->
-                repository.savePeer(
-                    addressKey = "$host:$port",
-                    label = manifest.deviceName,
-                    protocol = TransportProtocol.WIFI,
-                    host = host,
-                    port = port
-                )
-                _receiverState.update {
-                    it.copy(
-                        isConnecting = false,
-                        connectedPeerLabel = manifest.deviceName,
-                        connectedAddress = "$host:$port",
-                        connectedProtocol = TransportProtocol.WIFI,
-                        remoteManifest = manifest,
-                        selectedFileIds = emptySet(),
-                        infoMessage = "Conectado a ${manifest.deviceName} via Wi-Fi LAN."
-                    )
-                }
-            }.onFailure { err ->
-                _receiverState.update {
-                    it.copy(
-                        isConnecting = false,
-                        errorMessage = err.message ?: "Não foi possível conectar via Wi-Fi."
-                    )
-                }
-            }
+            onConnectionAuthorized(
+                protocol = TransportProtocol.WIFI,
+                host = host,
+                port = port,
+                peerAddress = "$host:$port",
+                fallbackLabel = host,
+                pin = pin,
+                token = null,
+                successMessagePrefix = "Conectado via Wi-Fi!"
+            )
         }
     }
 
@@ -642,34 +814,16 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch {
             _receiverState.update { it.copy(isConnecting = true, errorMessage = null, infoMessage = null) }
-            val result = bluetoothManager.fetchManifest(peer.address, pin)
-            result.onSuccess { manifest ->
-                repository.savePeer(
-                    addressKey = peer.address,
-                    label = peer.name,
-                    protocol = TransportProtocol.BLUETOOTH,
-                    host = peer.address,
-                    port = 0
-                )
-                _receiverState.update {
-                    it.copy(
-                        isConnecting = false,
-                        connectedPeerLabel = manifest.deviceName.ifBlank { peer.name },
-                        connectedAddress = peer.address,
-                        connectedProtocol = TransportProtocol.BLUETOOTH,
-                        remoteManifest = manifest,
-                        selectedFileIds = emptySet(),
-                        infoMessage = "Conectado a ${peer.name} via Bluetooth."
-                    )
-                }
-            }.onFailure { err ->
-                _receiverState.update {
-                    it.copy(
-                        isConnecting = false,
-                        errorMessage = err.message ?: "Falha ao conectar via Bluetooth. Confira se o servidor está ativo."
-                    )
-                }
-            }
+            onConnectionAuthorized(
+                protocol = TransportProtocol.BLUETOOTH,
+                host = peer.address,
+                port = 0,
+                peerAddress = peer.address,
+                fallbackLabel = peer.name,
+                pin = pin,
+                token = null,
+                successMessagePrefix = "Conectado via Bluetooth!"
+            )
         }
     }
 
@@ -677,35 +831,17 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
         val state = _receiverState.value
         val protocol = state.connectedProtocol ?: return
         val address = state.connectedAddress ?: return
-        val pin = state.pin.trim()
-        val token = state.sessionToken
-        viewModelScope.launch {
-            _receiverState.update { it.copy(isConnecting = true, errorMessage = null) }
-            val result = if (protocol == TransportProtocol.WIFI) {
-                val host = address.substringBefore(":")
-                val port = address.substringAfter(":", TransferProtocolServer.DEFAULT_PORT.toString())
-                    .toIntOrNull() ?: TransferProtocolServer.DEFAULT_PORT
-                wifiClient.fetchManifest(host, port, pin = pin, token = token)
-            } else {
-                bluetoothManager.fetchManifest(address, token ?: pin)
-            }
-            result.onSuccess { manifest ->
-                _receiverState.update {
-                    it.copy(
-                        isConnecting = false,
-                        remoteManifest = manifest,
-                        infoMessage = "Lista atualizada: ${manifest.items.size} arquivo(s) disponível(is)."
-                    )
-                }
-            }.onFailure { err ->
-                _receiverState.update {
-                    it.copy(
-                        isConnecting = false,
-                        errorMessage = err.message ?: "Falha ao atualizar lista remota."
-                    )
-                }
-            }
-        }
+        val crumbs = state.browseBreadcrumbs.ifEmpty { listOf(FolderBreadcrumb("Início", "", "")) }
+        val current = crumbs.last()
+        loadBrowseLocation(
+            protocol = protocol,
+            address = address,
+            pin = state.pin.trim(),
+            token = state.sessionToken,
+            folderId = current.folderId,
+            documentId = current.documentId,
+            nextBreadcrumbs = crumbs
+        )
     }
 
     fun disconnectPeer() {
@@ -718,49 +854,88 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
                 connectedAddress = null,
                 connectedProtocol = null,
                 remoteManifest = null,
+                browseBreadcrumbs = emptyList(),
+                browseEntries = emptyList(),
+                isBrowsingFolders = false,
                 selectedFileIds = emptySet(),
+                selectedFileItems = emptyMap(),
                 errorMessage = null,
                 infoMessage = null
             )
         }
     }
 
-    fun toggleFileSelection(fileId: String) {
+    fun toggleBrowseEntrySelection(entry: RemoteBrowseEntry) {
+        if (entry.isDirectory) return
         _receiverState.update { state ->
-            val next = if (fileId in state.selectedFileIds) {
-                state.selectedFileIds - fileId
+            val nextIds = state.selectedFileIds.toMutableSet()
+            val nextMap = state.selectedFileItems.toMutableMap()
+            if (entry.id in nextIds) {
+                nextIds.remove(entry.id)
+                nextMap.remove(entry.id)
             } else {
-                state.selectedFileIds + fileId
+                nextIds.add(entry.id)
+                nextMap[entry.id] = entry.toRemoteFileItem()
             }
-            state.copy(selectedFileIds = next)
+            state.copy(selectedFileIds = nextIds, selectedFileItems = nextMap)
+        }
+    }
+
+    fun toggleFileSelection(fileId: String) {
+        val entry = _receiverState.value.browseEntries.firstOrNull { it.id == fileId && !it.isDirectory }
+        if (entry != null) {
+            toggleBrowseEntrySelection(entry)
+            return
+        }
+        _receiverState.update { state ->
+            val item = state.remoteManifest?.items?.firstOrNull { it.id == fileId }
+            val nextIds = state.selectedFileIds.toMutableSet()
+            val nextMap = state.selectedFileItems.toMutableMap()
+            if (fileId in nextIds) {
+                nextIds.remove(fileId)
+                nextMap.remove(fileId)
+            } else {
+                nextIds.add(fileId)
+                if (item != null) nextMap[fileId] = item
+            }
+            state.copy(selectedFileIds = nextIds, selectedFileItems = nextMap)
         }
     }
 
     fun selectAllVisibleFiles() {
         val state = _receiverState.value
-        val items = state.remoteManifest?.items.orEmpty()
-        val visibleIds = items.filter {
-            state.categoryFilter == null || it.category == state.categoryFilter
-        }.map { it.id }.toSet()
+        val visibleFiles = state.browseEntries.filter {
+            !it.isDirectory && (state.categoryFilter == null || it.category == state.categoryFilter)
+        }
+        val visibleIds = visibleFiles.map { it.id }.toSet()
         _receiverState.update {
-            val next = if (it.selectedFileIds.containsAll(visibleIds) && visibleIds.isNotEmpty()) {
-                it.selectedFileIds - visibleIds
+            val nextIds = it.selectedFileIds.toMutableSet()
+            val nextMap = it.selectedFileItems.toMutableMap()
+            if (nextIds.containsAll(visibleIds) && visibleIds.isNotEmpty()) {
+                nextIds.removeAll(visibleIds)
+                visibleIds.forEach { id -> nextMap.remove(id) }
             } else {
-                it.selectedFileIds + visibleIds
+                visibleFiles.forEach { entry ->
+                    nextIds.add(entry.id)
+                    nextMap[entry.id] = entry.toRemoteFileItem()
+                }
             }
-            it.copy(selectedFileIds = next)
+            it.copy(selectedFileIds = nextIds, selectedFileItems = nextMap)
         }
     }
 
     fun downloadSelectedFiles() {
         val state = _receiverState.value
-        val manifest = state.remoteManifest ?: return
         val protocol = state.connectedProtocol ?: return
         val address = state.connectedAddress ?: return
         val peerName = state.connectedPeerLabel ?: "Dispositivo remoto"
         val pin = state.pin.trim()
 
-        val targets = manifest.items.filter { it.id in state.selectedFileIds }
+        val targets = if (state.selectedFileItems.isNotEmpty()) {
+            state.selectedFileIds.mapNotNull { state.selectedFileItems[it] }
+        } else {
+            state.remoteManifest?.items?.filter { it.id in state.selectedFileIds }.orEmpty()
+        }
         if (targets.isEmpty()) {
             _receiverState.update { it.copy(errorMessage = "Selecione ao menos um arquivo para recuperar.") }
             return
@@ -873,6 +1048,7 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
                 _receiverState.update {
                     it.copy(
                         selectedFileIds = emptySet(),
+                        selectedFileItems = emptyMap(),
                         infoMessage = "$successCount de ${targets.size} arquivo(s) salvo(s) em Fotos/Vídeos/Downloads > NexoLocal."
                     )
                 }
@@ -1039,6 +1215,29 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
     }
 
     // --- Sender Actions ---
+
+    fun addAuthorizedFolder(uri: Uri) {
+        folderStore.addFolder(uri)
+            .onSuccess { folder ->
+                appendServerEvent("Pasta autorizada permanentemente: ${folder.displayName}")
+                _senderState.update {
+                    it.copy(
+                        errorMessage = null,
+                        infoMessage = "Pasta \"${folder.displayName}\" autorizada! Ao aceitar um convite, o celular principal já abre ela automaticamente."
+                    )
+                }
+            }
+            .onFailure { err ->
+                _senderState.update {
+                    it.copy(errorMessage = err.message ?: "Não foi possível autorizar essa pasta.")
+                }
+            }
+    }
+
+    fun removeAuthorizedFolder(folderId: String) {
+        folderStore.removeFolder(folderId)
+        appendServerEvent("Pasta removida das autorizadas.")
+    }
 
     fun addSharedUris(uris: List<Uri>, forcedCategory: FileCategory? = null) {
         if (uris.isEmpty()) return
