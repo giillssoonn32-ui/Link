@@ -143,6 +143,12 @@ fun NexoLocalApp(
         }
     }
 
+    LaunchedEffect(receiverState.remoteManifest != null) {
+        if (receiverState.remoteManifest != null) {
+            currentTab = AppDestination.RECEIVE
+        }
+    }
+
     if (currentTab != AppDestination.HOME) {
         BackHandler { currentTab = AppDestination.HOME }
     }
@@ -308,6 +314,7 @@ fun NexoLocalApp(
                                 recentTransfers = history,
                                 isWifiServerRunning = senderState.isWifiServerRunning,
                                 isBtServerRunning = senderState.isBluetoothServerRunning,
+                                connectedDeviceName = receiverState.remoteManifest?.deviceName,
                                 onNavigateReceive = { currentTab = AppDestination.RECEIVE },
                                 onNavigateSend = { currentTab = AppDestination.SEND },
                                 onNavigateGuide = { currentTab = AppDestination.GUIDE },

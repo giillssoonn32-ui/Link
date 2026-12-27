@@ -26,6 +26,7 @@ import com.example.model.PairedBluetoothPeer
 import com.example.model.ProbeResult
 import com.example.model.RecoveredAppsReport
 import com.example.model.RemoteBrowseEntry
+import com.example.model.RemoteBrowseResult
 import com.example.model.RemoteFileItem
 import com.example.model.RemoteManifest
 import com.example.model.TransferStatus
@@ -877,12 +878,24 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
             _receiverState.update {
                 it.copy(pinChallenge = challenge.copy(isVerifying = true, errorMessage = null))
             }
-            val verifyRes = if (challenge.protocol == TransportProtocol.WIFI) {
+            var verifyRes = if (challenge.protocol == TransportProtocol.WIFI) {
                 wifiClient.browseRemote(challenge.host, challenge.port, pin = cleanPin, token = null, folderId = "", documentId = "")
             } else {
                 bluetoothManager.browseRemote(challenge.peerAddress, cleanPin, folderId = "", documentId = "")
             }
+            // Retry once on transient Bluetooth socket teardown right after invite accept.
+            if (verifyRes.isFailure && challenge.protocol == TransportProtocol.BLUETOOTH) {
+                val rawErr = verifyRes.exceptionOrNull()?.message.orEmpty()
+                val isAuthError = rawErr.contains("negado", ignoreCase = true) ||
+                    rawErr.contains("inválido", ignoreCase = true) ||
+                    rawErr.contains("403")
+                if (!isAuthError) {
+                    delay(550L)
+                    verifyRes = bluetoothManager.browseRemote(challenge.peerAddress, cleanPin, folderId = "", documentId = "")
+                }
+            }
             if (verifyRes.isSuccess) {
+                val prefetched = verifyRes.getOrThrow()
                 _receiverState.update { it.copy(pin = cleanPin, pinChallenge = null) }
                 onConnectionAuthorized(
                     protocol = challenge.protocol,
@@ -892,7 +905,8 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
                     fallbackLabel = challenge.deviceLabel,
                     pin = cleanPin,
                     token = null,
-                    successMessagePrefix = "PIN confirmado!"
+                    successMessagePrefix = "PIN confirmado!",
+                    prefetchedBrowseResult = prefetched
                 )
             } else {
                 val msg = verifyRes.exceptionOrNull()?.message.orEmpty()
@@ -928,12 +942,23 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
         fallbackLabel: String,
         pin: String,
         token: String?,
-        successMessagePrefix: String
+        successMessagePrefix: String,
+        prefetchedBrowseResult: RemoteBrowseResult? = null
     ) {
-        val browseRes = if (protocol == TransportProtocol.WIFI) {
+        val browseRes = if (prefetchedBrowseResult != null) {
+            Result.success(prefetchedBrowseResult)
+        } else if (protocol == TransportProtocol.WIFI) {
             wifiClient.browseRemote(host, port, pin = pin, token = token, folderId = "", documentId = "")
         } else {
-            bluetoothManager.browseRemote(peerAddress, token ?: pin, folderId = "", documentId = "")
+            // Give Android Bluetooth RFCOMM stack time to close the invite socket before opening BROWSE.
+            delay(450L)
+            val first = bluetoothManager.browseRemote(peerAddress, token ?: pin, folderId = "", documentId = "")
+            if (first.isSuccess) {
+                first
+            } else {
+                delay(700L)
+                bluetoothManager.browseRemote(peerAddress, token ?: pin, folderId = "", documentId = "")
+            }
         }
 
         if (browseRes.isSuccess) {
@@ -984,6 +1009,7 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
         val manifestRes = if (protocol == TransportProtocol.WIFI) {
             wifiClient.fetchManifest(host, port, pin = pin, token = token)
         } else {
+            delay(400L)
             bluetoothManager.fetchManifest(peerAddress, token ?: pin)
         }
         manifestRes.onSuccess { manifest ->

@@ -39,6 +39,11 @@ class AuthorizedFolderStore(private val context: Context) {
         private const val KEY_FOLDERS = "folders_json"
         private const val DOC_ID_PREFIX = "doc:"
 
+        internal fun isRootTreeDocId(treeDocId: String): Boolean {
+            val cleaned = treeDocId.substringAfter(":", treeDocId).trim('/')
+            return cleaned.isBlank()
+        }
+
         internal fun friendlyFolderName(treeDocId: String): String {
             val cleaned = treeDocId.substringAfter(":", treeDocId).trim('/')
             return cleaned.substringAfterLast('/').ifBlank { "Pasta autorizada" }
@@ -70,6 +75,7 @@ class AuthorizedFolderStore(private val context: Context) {
     }
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val sessionAuthorizedUris = java.util.concurrent.CopyOnWriteArraySet<String>()
     private val _folders = MutableStateFlow(loadValidFolders())
     val folders: StateFlow<List<AuthorizedFolder>> = _folders.asStateFlow()
 
@@ -81,11 +87,18 @@ class AuthorizedFolderStore(private val context: Context) {
             )
         }
         val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        if (isRootTreeDocId(treeDocId)) {
+            error("Escolha uma subpasta (como DCIM, Download ou Pictures) — o Android não libera a pasta raiz inteira.")
+        }
         val displayName = friendlyFolderName(treeDocId)
         val existing = loadValidFolders()
         val uriString = treeUri.toString()
-        val match = existing.firstOrNull { it.treeUri == uriString }
-        if (match != null) return@runCatching match
+        sessionAuthorizedUris.add(uriString.removeSuffix("/"))
+        val match = existing.firstOrNull { it.treeUri.removeSuffix("/") == uriString.removeSuffix("/") }
+        if (match != null) {
+            _folders.value = existing
+            return@runCatching match
+        }
 
         val entry = AuthorizedFolder(
             id = "fld_${UUID.randomUUID().toString().replace("-", "").take(8)}",
@@ -102,6 +115,7 @@ class AuthorizedFolderStore(private val context: Context) {
         val current = loadValidFolders()
         val removed = current.firstOrNull { it.id == folderId }
         if (removed != null) {
+            sessionAuthorizedUris.remove(removed.treeUri.removeSuffix("/"))
             runCatching {
                 context.contentResolver.releasePersistableUriPermission(
                     Uri.parse(removed.treeUri),
@@ -250,7 +264,7 @@ class AuthorizedFolderStore(private val context: Context) {
         val persisted = runCatching {
             context.contentResolver.persistedUriPermissions
                 .filter { it.isReadPermission }
-                .map { it.uri.toString() }
+                .map { it.uri.toString().removeSuffix("/") }
                 .toSet()
         }.getOrDefault(emptySet())
 
@@ -261,7 +275,10 @@ class AuthorizedFolderStore(private val context: Context) {
                     val obj = arr.getJSONObject(i)
                     val uri = obj.optString("treeUri", "")
                     if (uri.isBlank()) continue
-                    if (persisted.isNotEmpty() && uri !in persisted) continue
+                    val normalizedUri = uri.removeSuffix("/")
+                    if (persisted.isNotEmpty() && normalizedUri !in persisted && normalizedUri !in sessionAuthorizedUris) {
+                        continue
+                    }
                     add(
                         AuthorizedFolder(
                             id = obj.getString("id"),

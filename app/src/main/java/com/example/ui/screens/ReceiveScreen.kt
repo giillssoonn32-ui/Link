@@ -249,7 +249,7 @@ fun ReceiveScreen(
                                 ProtocolBadge(state.connectedProtocol)
                                 Spacer(Modifier.height(6.dp))
                                 Text(
-                                    text = manifest.deviceName,
+                                    text = "Pastas de ${manifest.deviceName}",
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Text(
@@ -381,10 +381,38 @@ fun ReceiveScreen(
 
                 if (remoteFolders.isEmpty() && breadcrumbs.size == 1) {
                     item {
-                        MessageBanner(
-                            text = "Nenhuma pasta inteira autorizada no outro celular ainda. Lá em Compartilhar, toque em \"Autorizar pasta inteira (1 vez)\" (ex.: DCIM ou Download) — depois basta aceitar o convite.",
-                            isError = false
-                        )
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.4f)),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "Conectado! Falta liberar a pasta no outro celular",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = "No celular secundário (ex.: M52), abra Compartilhar e toque em \"DCIM (Fotos)\" ou \"Download\", depois em \"USAR ESTA PASTA\" > \"Permitir\". Em seguida, toque em atualizar abaixo:",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Button(
+                                    onClick = onRefreshRemoteList,
+                                    enabled = !state.isConnecting && !state.isBrowsingFolders,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("receive_refresh_empty_folders_button")
+                                ) {
+                                    Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Atualizar pastas do outro celular")
+                                }
+                            }
+                        }
                     }
                 }
 

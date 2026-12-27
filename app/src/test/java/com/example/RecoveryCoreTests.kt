@@ -268,6 +268,10 @@ class RecoveryCoreTests {
 
     @Test
     fun authorizedFolderStore_encodesDocIdsAndExtractsFriendlyNames() {
+        assertTrue(com.example.data.AuthorizedFolderStore.isRootTreeDocId("primary:"))
+        assertTrue(com.example.data.AuthorizedFolderStore.isRootTreeDocId("primary:/"))
+        assertEquals(false, com.example.data.AuthorizedFolderStore.isRootTreeDocId("primary:DCIM"))
+
         assertEquals("DCIM", com.example.data.AuthorizedFolderStore.friendlyFolderName("primary:DCIM"))
         assertEquals("com.whatsapp", com.example.data.AuthorizedFolderStore.friendlyFolderName("primary:Android/media/com.whatsapp"))
 

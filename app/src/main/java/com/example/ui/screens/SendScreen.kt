@@ -5,7 +5,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -15,6 +17,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -582,10 +586,40 @@ fun SendScreen(
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = "Toque aqui NO CELULAR QUE TEM OS ARQUIVOS (ex.: M52). No seletor do Android, entre em uma pasta (como DCIM, Download ou Pictures) antes de tocar em \"USAR ESTA PASTA\". Depois, basta aceitar o convite.",
+                            text = "No celular que TEM os arquivos (ex.: M52), toque em um atalho abaixo — ele já abre direto dentro da pasta para você só tocar em \"USAR ESTA PASTA\" > \"Permitir\":",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        @OptIn(ExperimentalLayoutApi::class)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            listOf(
+                                "DCIM" to "DCIM (Fotos)",
+                                "Download" to "Download",
+                                "Pictures" to "Pictures",
+                                "Documents" to "Documents"
+                            ).forEach { (dirPath, label) ->
+                                OutlinedButton(
+                                    onClick = {
+                                        folderTreeLauncher.launch(buildInitialFolderUri(dirPath))
+                                    },
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("sender_quick_folder_${dirPath.lowercase()}")
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.Folder,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(label)
+                                }
+                            }
+                        }
                         Button(
                             onClick = { folderTreeLauncher.launch(null) },
                             modifier = Modifier
@@ -595,9 +629,20 @@ fun SendScreen(
                         ) {
                             Icon(Icons.Outlined.CreateNewFolder, contentDescription = null, modifier = Modifier.size(20.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Autorizar pasta inteira (1 vez)")
+                            Text("Escolher outra pasta (1 vez)")
                         }
-                        if (authorizedFolders.isNotEmpty()) {
+                        if (authorizedFolders.isEmpty()) {
+                            Text(
+                                text = "Nenhuma pasta liberada neste celular ainda.",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        } else {
+                            Text(
+                                text = "Pasta(s) liberada(s) para o celular principal (${authorizedFolders.size}):",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
                             authorizedFolders.forEach { folder ->
                                 Surface(
                                     color = MaterialTheme.colorScheme.surfaceContainer,
@@ -866,4 +911,17 @@ private fun copyText(context: Context, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
     cm.setPrimaryClip(ClipData.newPlainText("NexoLocal", text))
     Toast.makeText(context, "Endereço e PIN copiados.", Toast.LENGTH_SHORT).show()
+}
+
+private fun buildInitialFolderUri(relativePath: String): Uri? {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        runCatching {
+            DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents",
+                "primary:$relativePath"
+            )
+        }.getOrNull()
+    } else {
+        null
+    }
 }
