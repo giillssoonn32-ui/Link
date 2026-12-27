@@ -7,8 +7,12 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
+import androidx.core.content.ContextCompat
 import com.example.data.RecoveryRepository
 import com.example.data.SaveResult
 import com.example.model.InviteStatus
@@ -23,6 +27,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -81,6 +89,15 @@ class BluetoothTransferManager(
     var isServerRunning: Boolean = false
         private set
 
+    private val _nearbyPeers = MutableStateFlow<List<PairedBluetoothPeer>>(emptyList())
+    val nearbyPeers: StateFlow<List<PairedBluetoothPeer>> = _nearbyPeers.asStateFlow()
+
+    private val _isDiscovering = MutableStateFlow(false)
+    val isDiscovering: StateFlow<Boolean> = _isDiscovering.asStateFlow()
+
+    private var discoveryReceiver: BroadcastReceiver? = null
+    private var onBondChangedCallback: (() -> Unit)? = null
+
     fun updateSharedFiles(files: List<LocalSharedFile>) {
         sharedFiles.clear()
         sharedFiles.addAll(files)
@@ -92,6 +109,101 @@ class BluetoothTransferManager(
 
     fun updateDeviceId(id: String) {
         localDeviceId = id
+    }
+
+    @SuppressLint("MissingPermission")
+    fun startNearbyDiscovery(onBondChanged: () -> Unit = {}): Result<Unit> = runCatching {
+        if (!NetworkDiagnostics.hasBluetoothConnectPermission(context)) {
+            error("Permissão de Dispositivos Próximos necessária.")
+        }
+        val adapter = bluetoothAdapter ?: error("Bluetooth indisponível neste aparelho.")
+        if (!adapter.isEnabled) error("Ative o Bluetooth antes de procurar aparelhos.")
+
+        stopNearbyDiscovery()
+        onBondChangedCallback = onBondChanged
+        _nearbyPeers.value = emptyList()
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    BluetoothDevice.ACTION_FOUND -> {
+                        val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                        } ?: return
+                        val addr = runCatching { device.address }.getOrNull() ?: return
+                        val bondState = runCatching { device.bondState }.getOrDefault(BluetoothDevice.BOND_NONE)
+                        if (bondState == BluetoothDevice.BOND_BONDED) return
+                        val name = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: return
+                        val isPhone = runCatching {
+                            device.bluetoothClass?.majorDeviceClass == BluetoothClass.Device.Major.PHONE
+                        }.getOrDefault(false)
+                        val peer = PairedBluetoothPeer(name = name, address = addr, isPhone = isPhone)
+                        _nearbyPeers.update { current ->
+                            (current.filterNot { it.address == addr } + peer)
+                                .sortedWith(compareByDescending<PairedBluetoothPeer> { it.isPhone }.thenBy { it.name.lowercase() })
+                        }
+                    }
+
+                    BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
+                        _isDiscovering.value = false
+                    }
+
+                    BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                        onBondChangedCallback?.invoke()
+                        val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                        }
+                        if (device != null && runCatching { device.bondState }.getOrDefault(0) == BluetoothDevice.BOND_BONDED) {
+                            val addr = runCatching { device.address }.getOrNull()
+                            if (addr != null) {
+                                _nearbyPeers.update { list -> list.filterNot { it.address == addr } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val filter = IntentFilter().apply {
+            addAction(BluetoothDevice.ACTION_FOUND)
+            addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
+            addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+        }
+        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        discoveryReceiver = receiver
+        val started = runCatching { adapter.startDiscovery() }.getOrDefault(false)
+        _isDiscovering.value = started
+        if (!started) {
+            stopNearbyDiscovery()
+            error("Não foi possível iniciar a busca Bluetooth. Libere a permissão e tente novamente.")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun stopNearbyDiscovery() {
+        _isDiscovering.value = false
+        runCatching { bluetoothAdapter?.cancelDiscovery() }
+        discoveryReceiver?.let { r ->
+            runCatching { context.unregisterReceiver(r) }
+        }
+        discoveryReceiver = null
+    }
+
+    @SuppressLint("MissingPermission")
+    fun pairDevice(address: String): Result<Boolean> = runCatching {
+        if (!NetworkDiagnostics.hasBluetoothConnectPermission(context)) {
+            error("Permissão de Bluetooth necessária para parear.")
+        }
+        val adapter = bluetoothAdapter ?: error("Bluetooth indisponível.")
+        runCatching { adapter.cancelDiscovery() }
+        val device = adapter.getRemoteDevice(address)
+        device.createBond()
     }
 
     @SuppressLint("MissingPermission")

@@ -119,6 +119,8 @@ fun NexoLocalApp(
     val lanDevices by vm.lanDevices.collectAsStateWithLifecycle()
     val isDiscoveringWifi by vm.isDiscoveringWifi.collectAsStateWithLifecycle()
     val pairedBtPeers by vm.pairedBluetoothPeers.collectAsStateWithLifecycle()
+    val nearbyBtPeers by vm.nearbyBluetoothPeers.collectAsStateWithLifecycle()
+    val isDiscoveringBt by vm.isDiscoveringBluetooth.collectAsStateWithLifecycle()
     val savedPeers by vm.savedPeers.collectAsStateWithLifecycle()
     val receiverState by vm.receiverState.collectAsStateWithLifecycle()
     val senderState by vm.senderState.collectAsStateWithLifecycle()
@@ -334,6 +336,8 @@ fun NexoLocalApp(
                                 lanDevices = lanDevices,
                                 isDiscoveringWifi = isDiscoveringWifi,
                                 pairedBluetoothPeers = pairedBtPeers,
+                                nearbyBluetoothPeers = nearbyBtPeers,
+                                isDiscoveringBluetooth = isDiscoveringBt,
                                 savedPeers = savedPeers,
                                 onSetProtocol = vm::setReceiverProtocol,
                                 onUpdateHost = vm::updateManualHost,
@@ -342,6 +346,9 @@ fun NexoLocalApp(
                                 onUpdatePin = vm::updatePin,
                                 onStartWifiScan = vm::startWifiDiscovery,
                                 onStopWifiScan = vm::stopWifiDiscovery,
+                                onStartBluetoothScan = vm::startBluetoothDiscovery,
+                                onStopBluetoothScan = vm::stopBluetoothDiscovery,
+                                onPairBluetoothPeer = vm::pairBluetoothPeer,
                                 onSelectWifiPeer = vm::selectWifiPeer,
                                 onSelectLanHost = vm::selectLanHost,
                                 onSendInviteById = vm::sendInviteByIdOrAddress,

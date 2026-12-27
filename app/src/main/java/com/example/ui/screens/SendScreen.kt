@@ -298,18 +298,18 @@ fun SendScreen(
                                     }
                                     IconButton(
                                         onClick = {
-                                            val shareText = "NexoLocal pronto!\nID: ${state.deviceId}\nEndereço: $portalUrl\nPIN: ${state.pairingPin}"
+                                            val shareText = "Link do Portal NexoLocal (envie ou baixe arquivos pelo navegador):\nEndereço: $portalUrl\nPIN: ${state.pairingPin}\nID deste celular: ${state.deviceId}\n\nAbra o endereço no navegador, digite o PIN e escolha os arquivos para enviar direto para cá."
                                             val intent = Intent(Intent.ACTION_SEND).apply {
                                                 type = "text/plain"
                                                 putExtra(Intent.EXTRA_TEXT, shareText)
                                             }
-                                            context.startActivity(Intent.createChooser(intent, "Enviar dados de conexão"))
+                                            context.startActivity(Intent.createChooser(intent, "Enviar link do portal e PIN"))
                                         },
                                         modifier = Modifier.testTag("sender_share_url_button")
                                     ) {
                                         Icon(
                                             Icons.Outlined.Share,
-                                            contentDescription = "Compartilhar ID, endereço e PIN",
+                                            contentDescription = "Enviar link do portal web e PIN",
                                             tint = MaterialTheme.colorScheme.primary
                                         )
                                     }
@@ -378,7 +378,7 @@ fun SendScreen(
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Text(
-                                    text = "Endereços locais / Portal no navegador",
+                                    text = "Link do portal no navegador (enviar ou baixar arquivos com PIN)",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -910,7 +910,7 @@ fun SendScreen(
 private fun copyText(context: Context, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
     cm.setPrimaryClip(ClipData.newPlainText("NexoLocal", text))
-    Toast.makeText(context, "Endereço e PIN copiados.", Toast.LENGTH_SHORT).show()
+    Toast.makeText(context, "Link do portal e PIN copiados.", Toast.LENGTH_SHORT).show()
 }
 
 private fun buildInitialFolderUri(relativePath: String): Uri? {

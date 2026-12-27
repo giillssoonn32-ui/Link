@@ -280,8 +280,8 @@ fun HomeScreen(
 
             item {
                 RoleActionCard(
-                    title = "Celular Principal (Resgatar)",
-                    subtitle = "Buscar o aparelho secundário, digitar o PIN e baixar fotos, vídeos, documentos e lista de apps.",
+                    title = "Celular Principal (Secundário)",
+                    subtitle = "Buscar o aparelho secundário por Wi-Fi ou Bluetooth, aceitar/parear e acessar as pastas exclusivas dele.",
                     badge = "RECEPTOR",
                     icon = Icons.Outlined.Download,
                     accent = MaterialTheme.colorScheme.primary,

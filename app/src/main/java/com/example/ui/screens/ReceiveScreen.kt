@@ -103,6 +103,8 @@ fun ReceiveScreen(
     lanDevices: List<LanHostDevice>,
     isDiscoveringWifi: Boolean,
     pairedBluetoothPeers: List<PairedBluetoothPeer>,
+    nearbyBluetoothPeers: List<PairedBluetoothPeer>,
+    isDiscoveringBluetooth: Boolean,
     savedPeers: List<SavedPeerEntity>,
     onSetProtocol: (TransportProtocol) -> Unit,
     onUpdateHost: (String) -> Unit,
@@ -111,6 +113,9 @@ fun ReceiveScreen(
     onUpdatePin: (String) -> Unit,
     onStartWifiScan: () -> Unit,
     onStopWifiScan: () -> Unit,
+    onStartBluetoothScan: () -> Unit,
+    onStopBluetoothScan: () -> Unit,
+    onPairBluetoothPeer: (PairedBluetoothPeer) -> Unit,
     onSelectWifiPeer: (DiscoveredWifiPeer) -> Unit,
     onSelectLanHost: (LanHostDevice) -> Unit,
     onSendInviteById: () -> Unit,
@@ -162,15 +167,15 @@ fun ReceiveScreen(
         ) {
             item {
                 SectionHeader(
-                    title = "Resgatar arquivos",
+                    title = "Celular secundário",
                     subtitle = if (isConnected) {
                         if (availableStorageBytes > 0L) {
-                            "Espaço livre neste celular: ${formatByteSize(availableStorageBytes)}"
+                            "Pastas exclusivas conectadas · Espaço livre aqui: ${formatByteSize(availableStorageBytes)}"
                         } else {
-                            "Navegue pelas pastas do celular secundário"
+                            "Pastas exclusivas do aparelho secundário"
                         }
                     } else {
-                        "Este celular é o receptor. No outro aparelho (ex.: M52), abra Compartilhar, autorize as pastas e ligue Wi-Fi/BT."
+                        "Procure celulares no mesmo Wi-Fi ou pareie por Bluetooth. Após o aceite, as pastas exclusivas abrem aqui."
                     }
                 )
             }
@@ -249,7 +254,7 @@ fun ReceiveScreen(
                                 ProtocolBadge(state.connectedProtocol)
                                 Spacer(Modifier.height(6.dp))
                                 Text(
-                                    text = "Pastas de ${manifest.deviceName}",
+                                    text = "Pastas exclusivas de ${manifest.deviceName}",
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Text(
@@ -1101,6 +1106,72 @@ fun ReceiveScreen(
                                                         )
                                                     }
                                                 }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                SectionHeader(
+                                    title = "Novos aparelhos Bluetooth próximos",
+                                    subtitle = if (isDiscoveringBluetooth) {
+                                        "Buscando celulares ao redor para parear..."
+                                    } else {
+                                        "Encontre e pareie outro celular sem sair do app"
+                                    },
+                                    trailing = {
+                                        OutlinedButton(
+                                            onClick = if (isDiscoveringBluetooth) onStopBluetoothScan else onStartBluetoothScan,
+                                            modifier = Modifier.testTag("receive_bt_scan_button")
+                                        ) {
+                                            Icon(
+                                                if (isDiscoveringBluetooth) Icons.Outlined.Stop else Icons.Outlined.Radar,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(if (isDiscoveringBluetooth) "Parar" else "Procurar")
+                                        }
+                                    }
+                                )
+
+                                if (isDiscoveringBluetooth) {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
+
+                                if (nearbyBluetoothPeers.isNotEmpty()) {
+                                    nearbyBluetoothPeers.forEach { peer ->
+                                        Card(
+                                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.4f)),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("bt_nearby_${peer.address}")
+                                                .clickable { onPairBluetoothPeer(peer) }
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(14.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                            ) {
+                                                Icon(
+                                                    if (peer.isPhone) Icons.Outlined.Smartphone else Icons.Outlined.Bluetooth,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.tertiary
+                                                )
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(peer.name, style = MaterialTheme.typography.titleSmall)
+                                                    Text(
+                                                        peer.address,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        fontFamily = MonoFontFamily,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                                Text(
+                                                    "Parear",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    color = MaterialTheme.colorScheme.tertiary
+                                                )
                                             }
                                         }
                                     }

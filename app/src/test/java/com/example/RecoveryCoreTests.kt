@@ -304,4 +304,40 @@ class RecoveryCoreTests {
         assertEquals("v1.2", parsed.latestVersion)
         assertEquals("Melhorias para Android 16", parsed.releaseNotes)
     }
+
+    @Test
+    fun transferProtocolServer_sanitizesUploadFileNameAndClassifiesCategory() {
+        assertEquals(
+            "DCIM_foto_2026.jpg",
+            com.example.network.TransferProtocolServer.sanitizeUploadFileName("DCIM/foto:2026.jpg")
+        )
+        assertEquals(
+            "segredo.txt",
+            com.example.network.TransferProtocolServer.sanitizeUploadFileName("..segredo.txt")
+        )
+        assertEquals(
+            "arquivo_ok.pdf",
+            com.example.network.TransferProtocolServer.sanitizeUploadFileName("arquivo\\ok.pdf")
+        )
+        assertTrue(
+            com.example.network.TransferProtocolServer.sanitizeUploadFileName("   ").startsWith("arquivo_")
+        )
+
+        assertEquals(
+            FileCategory.PHOTO,
+            com.example.network.TransferProtocolServer.classifyUploadCategory("image/jpeg", "foto.jpg")
+        )
+        assertEquals(
+            FileCategory.VIDEO,
+            com.example.network.TransferProtocolServer.classifyUploadCategory("video/mp4", "video.mp4")
+        )
+        assertEquals(
+            FileCategory.APK,
+            com.example.network.TransferProtocolServer.classifyUploadCategory("application/octet-stream", "app.apk")
+        )
+        assertEquals(
+            FileCategory.DOCUMENT,
+            com.example.network.TransferProtocolServer.classifyUploadCategory("application/pdf", "nota.pdf")
+        )
+    }
 }

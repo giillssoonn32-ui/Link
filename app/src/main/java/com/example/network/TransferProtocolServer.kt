@@ -2,6 +2,7 @@ package com.example.network
 
 import android.os.Build
 import com.example.data.RecoveryRepository
+import com.example.model.FileCategory
 import com.example.model.InviteStatus
 import com.example.model.LocalSharedFile
 import com.example.model.RemoteFileItem
@@ -14,9 +15,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
@@ -34,10 +36,27 @@ class TransferProtocolServer(
     private val inviteCoordinator: InviteCoordinator,
     private val scope: CoroutineScope,
     private val onEvent: (String) -> Unit,
-    private val onOutgoingProgress: (fileName: String?, sentBytes: Long, totalBytes: Long) -> Unit = { _, _, _ -> }
+    private val onOutgoingProgress: (fileName: String?, sentBytes: Long, totalBytes: Long) -> Unit = { _, _, _ -> },
+    private val onIncomingUploadSaved: (fileName: String, sizeBytes: Long, category: FileCategory, savedUri: String, peerAddress: String) -> Unit = { _, _, _, _, _ -> }
 ) {
     companion object {
         const val DEFAULT_PORT = 8473
+        const val MAX_UPLOAD_BYTES = 2L * 1024L * 1024L * 1024L
+
+        internal fun sanitizeUploadFileName(raw: String): String {
+            val cleaned = raw.trim()
+                .replace(Regex("""[/\\:*?"<>|\r\n]"""), "_")
+                .trimStart('.')
+                .take(120)
+            return cleaned.ifBlank { "arquivo_${System.currentTimeMillis()}" }
+        }
+
+        internal fun classifyUploadCategory(mimeType: String, fileName: String): FileCategory = when {
+            mimeType.startsWith("image/", ignoreCase = true) -> FileCategory.PHOTO
+            mimeType.startsWith("video/", ignoreCase = true) -> FileCategory.VIDEO
+            fileName.endsWith(".apk", ignoreCase = true) -> FileCategory.APK
+            else -> FileCategory.DOCUMENT
+        }
     }
 
     private var serverSocket: ServerSocket? = null
@@ -118,17 +137,40 @@ class TransferProtocolServer(
         return runCatching { ServerSocket(0) }.getOrNull()
     }
 
+    private fun readHttpLine(input: BufferedInputStream): String? {
+        val baos = ByteArrayOutputStream(128)
+        var anyRead = false
+        while (true) {
+            val b = input.read()
+            if (b == -1) {
+                return if (anyRead) baos.toString(Charsets.ISO_8859_1.name()) else null
+            }
+            anyRead = true
+            if (b == '\n'.code) break
+            if (b != '\r'.code) {
+                baos.write(b)
+                if (baos.size() > 8192) break
+            }
+        }
+        return baos.toString(Charsets.ISO_8859_1.name())
+    }
+
     private suspend fun handleClient(socket: Socket) {
         socket.use { s ->
-            s.soTimeout = 30_000
-            val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
+            s.soTimeout = 60_000
+            val input = BufferedInputStream(s.getInputStream())
             val out = BufferedOutputStream(s.getOutputStream())
 
-            val requestLine = reader.readLine() ?: return
-            // Drain HTTP headers
+            val requestLine = readHttpLine(input) ?: return
+            val headers = mutableMapOf<String, String>()
             while (true) {
-                val line = reader.readLine() ?: break
+                val line = readHttpLine(input) ?: break
                 if (line.isEmpty()) break
+                val sep = line.indexOf(':')
+                if (sep > 0) {
+                    headers[line.substring(0, sep).trim().lowercase(Locale.ROOT)] =
+                        line.substring(sep + 1).trim()
+                }
             }
 
             val parts = requestLine.split(" ")
@@ -138,7 +180,7 @@ class TransferProtocolServer(
             }
 
             val method = parts[0]
-            if (method != "GET" && method != "HEAD") {
+            if (method != "GET" && method != "HEAD" && method != "POST") {
                 sendText(out, 405, "Method Not Allowed", "text/plain", "Método não suportado.")
                 return
             }
@@ -146,12 +188,83 @@ class TransferProtocolServer(
             val rawTarget = parts[1]
             val path = rawTarget.substringBefore("?")
             val query = parseQuery(rawTarget.substringAfter("?", ""))
-            val providedPin = query["pin"].orEmpty()
-            val providedToken = query["token"].orEmpty()
+            val providedPin = query["pin"].orEmpty().ifBlank { headers["x-pin"].orEmpty() }
+            val providedToken = query["token"].orEmpty().ifBlank { headers["x-token"].orEmpty() }
             val isAuthorized = (providedPin.isNotBlank() && providedPin == pairingPin) ||
                 inviteCoordinator.isTokenValid(providedToken)
 
             when {
+                method == "POST" && path == "/api/upload" -> {
+                    if (!isAuthorized) {
+                        sendText(out, 403, "Forbidden", "application/json; charset=utf-8", """{"error":"PIN inválido ou sessão não autorizada"}""")
+                        return
+                    }
+                    val contentLength = headers["content-length"]?.toLongOrNull() ?: -1L
+                    if (contentLength <= 0L) {
+                        sendText(out, 400, "Bad Request", "application/json; charset=utf-8", """{"error":"Arquivo vazio ou sem tamanho informado"}""")
+                        return
+                    }
+                    if (contentLength > MAX_UPLOAD_BYTES) {
+                        sendText(out, 413, "Payload Too Large", "application/json; charset=utf-8", """{"error":"Arquivo maior que o limite de 2 GB"}""")
+                        return
+                    }
+                    val rawName = headers["x-file-name"]
+                        ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+                        .orEmpty()
+                        .ifBlank { query["name"].orEmpty() }
+                    val safeName = sanitizeUploadFileName(rawName)
+                    val mimeType = headers["content-type"]?.substringBefore(";")?.trim()
+                        ?.takeIf { it.isNotBlank() && !it.equals("application/x-www-form-urlencoded", ignoreCase = true) }
+                        ?: "application/octet-stream"
+                    val category = classifyUploadCategory(mimeType, safeName)
+                    val remoteIp = s.inetAddress?.hostAddress ?: "Wi-Fi"
+
+                    val boundedStream = object : InputStream() {
+                        private var remaining = contentLength
+                        override fun read(): Int {
+                            if (remaining <= 0L) return -1
+                            val b = input.read()
+                            if (b >= 0) remaining--
+                            return b
+                        }
+
+                        override fun read(b: ByteArray, off: Int, len: Int): Int {
+                            if (remaining <= 0L) return -1
+                            val toRead = minOf(len.toLong(), remaining).toInt()
+                            val n = input.read(b, off, toRead)
+                            if (n > 0) remaining -= n.toLong()
+                            return n
+                        }
+                    }
+
+                    try {
+                        val saved = repository.saveStreamToStorage(
+                            fileName = safeName,
+                            mimeType = mimeType,
+                            category = category,
+                            inputStream = boundedStream,
+                            expectedBytes = contentLength,
+                            onProgress = { written ->
+                                onOutgoingProgress("Recebendo: $safeName", written, contentLength)
+                            }
+                        )
+                        onOutgoingProgress(null, 0L, 0L)
+                        onEvent("Recebido pelo link: $safeName (${formatByteSize(saved.bytesWritten)}) de $remoteIp")
+                        onIncomingUploadSaved(safeName, saved.bytesWritten, category, saved.savedUri, remoteIp)
+                        val reply = JSONObject().apply {
+                            put("ok", true)
+                            put("fileName", safeName)
+                            put("sizeBytes", saved.bytesWritten)
+                        }.toString()
+                        sendText(out, 200, "OK", "application/json; charset=utf-8", reply)
+                    } catch (e: Exception) {
+                        onOutgoingProgress(null, 0L, 0L)
+                        onEvent("Erro ao receber $safeName: ${e.message}")
+                        sendText(out, 500, "Internal Server Error", "application/json; charset=utf-8", """{"error":"Falha ao salvar arquivo no celular principal"}""")
+                    }
+                    return
+                }
+
                 path == "/api/ping" -> {
                     val payload = JSONObject().apply {
                         put("app", "NexoLocal")
@@ -439,45 +552,134 @@ class TransferProtocolServer(
 
     private fun buildPortalHtml(providedPin: String): String {
         val unlocked = providedPin == pairingPin
-        val itemsHtml = if (!unlocked) {
+        val deviceModel = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
+        val escapedDevice = deviceModel
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+
+        val bodyContent = if (!unlocked) {
             """
-            <form method="get" action="/" style="margin-top:20px;display:flex;gap:10px;flex-wrap:wrap;">
-              <input name="pin" type="password" inputmode="numeric" maxlength="6" placeholder="Digite o PIN" required
-                style="flex:1;min-width:140px;padding:14px;border-radius:12px;border:1px solid #38464B;background:#161E22;color:#DEE6E9;font-size:18px;letter-spacing:4px;text-align:center;" />
-              <button type="submit"
-                style="padding:14px 24px;border-radius:12px;border:none;background:#4CDADD;color:#00373A;font-weight:700;font-size:16px;cursor:pointer;">
-                Acessar arquivos
-              </button>
-            </form>
+            <div style="margin-top:20px;padding:18px;border-radius:16px;background:#161E22;border:1px solid #2A363D;">
+              <div style="font-weight:700;font-size:16px;color:#DEE6E9;">Digite o PIN exibido neste celular</div>
+              <p style="margin:6px 0 14px 0;font-size:13px;color:#B8C6CA;">Depois de entrar, você poderá <b>enviar fotos, vídeos e documentos</b> deste aparelho para o $escapedDevice ou baixar os itens compartilhados.</p>
+              <form method="get" action="/" style="display:flex;gap:10px;flex-wrap:wrap;">
+                <input name="pin" type="password" inputmode="numeric" maxlength="6" placeholder="PIN" required
+                  style="flex:1;min-width:140px;padding:14px;border-radius:12px;border:1px solid #38464B;background:#0D1316;color:#DEE6E9;font-size:20px;letter-spacing:5px;text-align:center;" />
+                <button type="submit"
+                  style="padding:14px 24px;border-radius:12px;border:none;background:#4CDADD;color:#00373A;font-weight:700;font-size:16px;cursor:pointer;">
+                  Entrar
+                </button>
+              </form>
+            </div>
             """.trimIndent()
-        } else if (sharedFiles.isEmpty()) {
-            """<p style="color:#B8C6CA;margin-top:20px;">Nenhum arquivo selecionado ainda neste celular.</p>"""
         } else {
             val encodedPin = URLEncoder.encode(pairingPin, "UTF-8")
-            val zipBanner = if (sharedFiles.size >= 2) {
+            val jsPin = pairingPin.filter { it.isDigit() }
+            val uploadBox = """
+            <div style="margin-top:20px;padding:18px;border-radius:16px;background:#122528;border:1.5px solid #4CDADD;">
+              <div style="font-size:11px;letter-spacing:1.2px;color:#4CDADD;font-weight:700;">ENVIAR PARA $escapedDevice</div>
+              <h2 style="margin:6px 0 6px 0;font-size:19px;color:#F0F6F7;">Enviar arquivos deste celular</h2>
+              <p style="margin:0 0 14px 0;font-size:13px;color:#B8C6CA;">Escolha fotos, vídeos ou documentos. Eles serão salvos direto em <b>Pictures / Movies / Downloads &gt; NexoLocal</b> no celular principal.</p>
+              <input id="fileInput" type="file" multiple
+                style="display:block;width:100%;box-sizing:border-box;padding:12px;border-radius:12px;border:1px dashed #4CDADD;background:#0D1316;color:#DEE6E9;font-size:14px;" />
+              <button id="uploadBtn" type="button"
+                style="margin-top:12px;width:100%;padding:14px;border-radius:12px;border:none;background:#4CDADD;color:#00373A;font-weight:700;font-size:15px;cursor:pointer;">
+                Enviar arquivos agora
+              </button>
+              <div id="uploadStatus" style="margin-top:12px;font-size:13px;color:#B8C6CA;word-break:break-word;"></div>
+              <div id="uploadList" style="margin-top:8px;display:flex;flex-direction:column;gap:6px;"></div>
+            </div>
+            <script>
+              (function() {
+                var btn = document.getElementById('uploadBtn');
+                var input = document.getElementById('fileInput');
+                var status = document.getElementById('uploadStatus');
+                var list = document.getElementById('uploadList');
+                btn.addEventListener('click', function() {
+                  var files = input.files;
+                  if (!files || files.length === 0) {
+                    status.textContent = 'Selecione ao menos um arquivo primeiro.';
+                    return;
+                  }
+                  btn.disabled = true;
+                  list.textContent = '';
+                  var total = files.length;
+                  var okCount = 0;
+                  var idx = 0;
+                  function sendNext() {
+                    if (idx >= total) {
+                      status.textContent = 'Concluído: ' + okCount + ' de ' + total + ' arquivo(s) enviado(s) para o celular principal.';
+                      btn.disabled = false;
+                      input.value = '';
+                      return;
+                    }
+                    var f = files[idx];
+                    idx += 1;
+                    status.textContent = 'Enviando (' + idx + '/' + total + '): ' + f.name + '...';
+                    var row = document.createElement('div');
+                    row.style.fontSize = '12px';
+                    row.style.color = '#DEE6E9';
+                    row.textContent = 'Enviando: ' + f.name;
+                    list.appendChild(row);
+                    fetch('/api/upload?pin=$jsPin', {
+                      method: 'POST',
+                      headers: {
+                        'X-File-Name': encodeURIComponent(f.name),
+                        'Content-Type': f.type || 'application/octet-stream'
+                      },
+                      body: f
+                    }).then(function(res) {
+                      if (!res.ok) throw new Error('Falha HTTP ' + res.status);
+                      okCount += 1;
+                      row.style.color = '#4CDADD';
+                      row.textContent = 'OK: ' + f.name;
+                    }).catch(function(err) {
+                      row.style.color = '#FFB4AB';
+                      row.textContent = 'Erro em ' + f.name + ': ' + err.message;
+                    }).finally(sendNext);
+                  }
+                  sendNext();
+                });
+              })();
+            </script>
+            """.trimIndent()
+
+            val downloadSection = if (sharedFiles.isEmpty()) {
+                """<p style="color:#8E9FA5;font-size:13px;margin-top:20px;">Nenhum arquivo foi colocado para download por $escapedDevice no momento. Você já pode usar a caixa acima para enviar arquivos.</p>"""
+            } else {
+                val zipBanner = if (sharedFiles.size >= 2) {
+                    """
+                    <a href="/api/archive.zip?pin=$encodedPin"
+                       style="display:block;text-align:center;text-decoration:none;margin-top:12px;padding:13px 16px;border-radius:12px;background:#1F2A30;border:1px solid #4CDADD;color:#4CDADD;font-weight:700;font-size:14px;">
+                      Baixar todos os ${sharedFiles.size} arquivos (.ZIP)
+                    </a>
+                    """.trimIndent()
+                } else ""
+                val rows = sharedFiles.joinToString("\n") { f ->
+                    val escapedName = f.displayName.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                    """
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:14px;margin-top:10px;background:#161E22;border:1px solid #2A363D;border-radius:14px;">
+                      <div style="min-width:0;">
+                        <div style="font-weight:600;color:#DEE6E9;word-break:break-word;">$escapedName</div>
+                        <div style="font-size:12px;color:#B8C6CA;margin-top:2px;">${f.category.label} · ${formatByteSize(f.sizeBytes)}</div>
+                      </div>
+                      <a href="/api/file/${f.id}?pin=$encodedPin"
+                         style="white-space:nowrap;text-decoration:none;padding:10px 16px;border-radius:10px;background:#1F2A30;border:1px solid #4CDADD;color:#4CDADD;font-weight:700;font-size:13px;">
+                        Baixar
+                      </a>
+                    </div>
+                    """.trimIndent()
+                }
                 """
-                <a href="/api/archive.zip?pin=$encodedPin"
-                   style="display:block;text-align:center;text-decoration:none;margin-top:18px;padding:14px 18px;border-radius:14px;background:#4CDADD;color:#00373A;font-weight:700;font-size:15px;">
-                  Baixar todos os ${sharedFiles.size} arquivos (.ZIP)
-                </a>
-                """.trimIndent()
-            } else ""
-            val rows = sharedFiles.joinToString("\n") { f ->
-                val escapedName = f.displayName.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-                """
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:14px;margin-top:10px;background:#161E22;border:1px solid #2A363D;border-radius:14px;">
-                  <div style="min-width:0;">
-                    <div style="font-weight:600;color:#DEE6E9;word-break:break-word;">$escapedName</div>
-                    <div style="font-size:12px;color:#B8C6CA;margin-top:2px;">${f.category.label} · ${formatByteSize(f.sizeBytes)}</div>
-                  </div>
-                  <a href="/api/file/${f.id}?pin=$encodedPin"
-                     style="white-space:nowrap;text-decoration:none;padding:10px 16px;border-radius:10px;background:#1F2A30;border:1px solid #4CDADD;color:#4CDADD;font-weight:700;font-size:13px;">
-                    Baixar
-                  </a>
+                <div style="margin-top:24px;">
+                  <div style="font-size:12px;letter-spacing:1.2px;color:#B8C6CA;font-weight:700;">BAIXAR DE $escapedDevice</div>
+                  $zipBanner
+                  $rows
                 </div>
                 """.trimIndent()
             }
-            zipBanner + "\n" + rows
+            uploadBox + "\n" + downloadSection
         }
 
         return """
@@ -491,9 +693,9 @@ class TransferProtocolServer(
             <body style="margin:0;padding:24px;font-family:system-ui,-apple-system,sans-serif;background:#0D1316;color:#DEE6E9;">
               <div style="max-width:640px;margin:0 auto;">
                 <div style="font-size:12px;letter-spacing:1.4px;color:#4CDADD;font-weight:700;">NEXOLOCAL · REDE LOCAL</div>
-                <h1 style="margin:6px 0 4px 0;font-size:26px;">${Build.MANUFACTURER} ${Build.MODEL}</h1>
-                <p style="margin:0;color:#B8C6CA;font-size:14px;">Conexão direta pelo Wi-Fi local. Nenhum dado sai para a internet.</p>
-                $itemsHtml
+                <h1 style="margin:6px 0 4px 0;font-size:26px;">$escapedDevice</h1>
+                <p style="margin:0;color:#B8C6CA;font-size:14px;">Envio e recebimento direto pelo Wi-Fi local. Nenhum dado sai para a internet.</p>
+                $bodyContent
               </div>
             </body>
             </html>

@@ -172,6 +172,30 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
                     outgoingTotalBytes = total
                 )
             }
+        },
+        onIncomingUploadSaved = { fileName, sizeBytes, category, savedUri, peerAddress ->
+            _senderState.update {
+                it.copy(
+                    errorMessage = null,
+                    infoMessage = "Arquivo recebido pelo link: $fileName"
+                )
+            }
+            _availableStorageBytes.value = NetworkDiagnostics.getAvailableStorageBytes()
+            viewModelScope.launch {
+                repository.logTransfer(
+                    TransferRecord(
+                        fileName = fileName,
+                        category = category.name,
+                        protocol = TransportProtocol.WIFI.name,
+                        direction = "RECEIVED",
+                        sizeBytes = sizeBytes,
+                        status = TransferStatus.COMPLETED.name,
+                        peerName = "Portal web ($peerAddress)",
+                        savedUri = savedUri,
+                        sha256Verified = false
+                    )
+                )
+            }
         }
     )
 
@@ -240,6 +264,9 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = emptyList()
     )
+
+    val nearbyBluetoothPeers: StateFlow<List<PairedBluetoothPeer>> = bluetoothManager.nearbyPeers
+    val isDiscoveringBluetooth: StateFlow<Boolean> = bluetoothManager.isDiscovering
 
     val transferHistory: StateFlow<List<TransferRecord>> = repository.transferHistory.stateIn(
         scope = viewModelScope,
@@ -437,6 +464,49 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
         lanScanJob = null
         _isLanScanning.value = false
         nsdHelper.stopDiscovery()
+    }
+
+    fun startBluetoothDiscovery() {
+        refreshDiagnostics()
+        bluetoothManager.startNearbyDiscovery(onBondChanged = ::refreshDiagnostics)
+            .onSuccess {
+                _receiverState.update {
+                    it.copy(
+                        errorMessage = null,
+                        infoMessage = "Procurando celulares Bluetooth próximos..."
+                    )
+                }
+            }
+            .onFailure { err ->
+                _receiverState.update {
+                    it.copy(errorMessage = err.message ?: "Não foi possível iniciar a busca Bluetooth.")
+                }
+            }
+    }
+
+    fun stopBluetoothDiscovery() {
+        bluetoothManager.stopNearbyDiscovery()
+    }
+
+    fun pairBluetoothPeer(peer: PairedBluetoothPeer) {
+        bluetoothManager.pairDevice(peer.address)
+            .onSuccess { started ->
+                _receiverState.update {
+                    it.copy(
+                        errorMessage = null,
+                        infoMessage = if (started) {
+                            "Pedido de pareamento enviado para ${peer.name}. Confirme nos dois celulares."
+                        } else {
+                            "Não foi possível iniciar o pareamento com ${peer.name}."
+                        }
+                    )
+                }
+            }
+            .onFailure { err ->
+                _receiverState.update {
+                    it.copy(errorMessage = err.message ?: "Erro ao parear ${peer.name}.")
+                }
+            }
     }
 
     fun selectWifiPeer(peer: DiscoveredWifiPeer) {
@@ -1835,6 +1905,7 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
         nsdHelper.stopDiscovery()
         nsdHelper.unregisterService()
         wifiServer.stop()
+        bluetoothManager.stopNearbyDiscovery()
         bluetoothManager.stopServer()
     }
 }
