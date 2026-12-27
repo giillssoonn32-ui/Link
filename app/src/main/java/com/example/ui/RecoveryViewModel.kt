@@ -40,6 +40,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -138,6 +139,7 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
 
     private var downloadJob: Job? = null
     private var inviteJob: Job? = null
+    private var lanScanJob: Job? = null
 
     val pendingInvites: StateFlow<List<ConnectionInvite>> = inviteCoordinator.pendingInvites
     val authorizedSessions: StateFlow<List<AuthorizedSession>> = inviteCoordinator.authorizedSessions
@@ -145,8 +147,34 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
     private val _radioStatus = MutableStateFlow(NetworkDiagnostics.inspectRadios(application))
     val radioStatus: StateFlow<DeviceRadioStatus> = _radioStatus.asStateFlow()
 
-    val discoveredWifiPeers: StateFlow<List<DiscoveredWifiPeer>> = nsdHelper.discoveredPeers
-    val isDiscoveringWifi: StateFlow<Boolean> = nsdHelper.isDiscovering
+    private val _lanScannedPeers = MutableStateFlow<List<DiscoveredWifiPeer>>(emptyList())
+    private val _isLanScanning = MutableStateFlow(false)
+
+    val discoveredWifiPeers: StateFlow<List<DiscoveredWifiPeer>> = combine(
+        nsdHelper.discoveredPeers,
+        _lanScannedPeers
+    ) { nsdPeers, lanPeers ->
+        val merged = linkedMapOf<String, DiscoveredWifiPeer>()
+        nsdPeers.forEach { merged["${it.host}:${it.port}"] = it }
+        // Prefer friendly deviceName returned directly by /api/ping when both find the same host:port.
+        lanPeers.forEach { merged["${it.host}:${it.port}"] = it }
+        merged.values.sortedBy { it.serviceName.lowercase() }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val isDiscoveringWifi: StateFlow<Boolean> = combine(
+        nsdHelper.isDiscovering,
+        _isLanScanning
+    ) { nsdActive, lanActive ->
+        nsdActive || lanActive
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = false
+    )
 
     private val _pairedBluetoothPeers = MutableStateFlow<List<PairedBluetoothPeer>>(emptyList())
     val pairedBluetoothPeers: StateFlow<List<PairedBluetoothPeer>> = _pairedBluetoothPeers.asStateFlow()
@@ -248,9 +276,29 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
     fun startWifiDiscovery() {
         refreshDiagnostics()
         nsdHelper.startDiscovery()
+        lanScanJob?.cancel()
+        _lanScannedPeers.value = emptyList()
+        _isLanScanning.value = true
+        lanScanJob = viewModelScope.launch {
+            try {
+                NetworkDiagnostics.scanLocalWifiPeers(
+                    port = TransferProtocolServer.DEFAULT_PORT,
+                    onPeerFound = { peer ->
+                        _lanScannedPeers.update { current ->
+                            (current.filterNot { it.host == peer.host && it.port == peer.port } + peer)
+                        }
+                    }
+                )
+            } finally {
+                _isLanScanning.value = false
+            }
+        }
     }
 
     fun stopWifiDiscovery() {
+        lanScanJob?.cancel()
+        lanScanJob = null
+        _isLanScanning.value = false
         nsdHelper.stopDiscovery()
     }
 
@@ -1182,6 +1230,7 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
         super.onCleared()
         downloadJob?.cancel()
         inviteJob?.cancel()
+        lanScanJob?.cancel()
         inviteCoordinator.clearAll()
         nsdHelper.stopDiscovery()
         nsdHelper.unregisterService()

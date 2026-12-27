@@ -10,7 +10,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.net.Inet4Address
+import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 class NsdHelper(context: Context) {
 
@@ -28,6 +30,8 @@ class NsdHelper(context: Context) {
     private var registeredServiceName: String? = null
 
     private val peersMap = ConcurrentHashMap<String, DiscoveredWifiPeer>()
+    private val resolveQueue = ArrayDeque<NsdServiceInfo>()
+    private val isResolving = AtomicBoolean(false)
     private val _discoveredPeers = MutableStateFlow<List<DiscoveredWifiPeer>>(emptyList())
     val discoveredPeers: StateFlow<List<DiscoveredWifiPeer>> = _discoveredPeers.asStateFlow()
 
@@ -129,10 +133,29 @@ class NsdHelper(context: Context) {
         }
     }
 
-    @Suppress("DEPRECATION")
     private fun resolvePeer(manager: NsdManager, service: NsdServiceInfo) {
+        synchronized(resolveQueue) {
+            if (resolveQueue.none { it.serviceName == service.serviceName }) {
+                resolveQueue.addLast(service)
+            }
+        }
+        drainResolveQueue(manager)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun drainResolveQueue(manager: NsdManager) {
+        if (!isResolving.compareAndSet(false, true)) return
+        val next = synchronized(resolveQueue) { resolveQueue.pollFirst() }
+        if (next == null) {
+            isResolving.set(false)
+            return
+        }
+
         val resolveListener = object : NsdManager.ResolveListener {
-            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = Unit
+            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                isResolving.set(false)
+                drainResolveQueue(manager)
+            }
 
             override fun onServiceResolved(info: NsdServiceInfo) {
                 val hostAddr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -140,17 +163,26 @@ class NsdHelper(context: Context) {
                         ?: info.hostAddresses.firstOrNull()?.hostAddress
                 } else {
                     info.host?.hostAddress
-                } ?: return
+                }
 
-                peersMap[info.serviceName] = DiscoveredWifiPeer(
-                    serviceName = info.serviceName,
-                    host = hostAddr,
-                    port = info.port
-                )
-                _discoveredPeers.value = peersMap.values.sortedBy { it.serviceName }
+                if (hostAddr != null) {
+                    peersMap[info.serviceName] = DiscoveredWifiPeer(
+                        serviceName = info.serviceName,
+                        host = hostAddr,
+                        port = info.port
+                    )
+                    _discoveredPeers.value = peersMap.values.sortedBy { it.serviceName }
+                }
+                isResolving.set(false)
+                drainResolveQueue(manager)
             }
         }
-        runCatching { manager.resolveService(service, resolveListener) }
+        runCatching {
+            manager.resolveService(next, resolveListener)
+        }.onFailure {
+            isResolving.set(false)
+            drainResolveQueue(manager)
+        }
     }
 
     fun stopDiscovery() {
@@ -161,6 +193,8 @@ class NsdHelper(context: Context) {
             }
         }
         discoveryListener = null
+        synchronized(resolveQueue) { resolveQueue.clear() }
+        isResolving.set(false)
         _isDiscovering.value = false
         runCatching {
             if (multicastLock?.isHeld == true) multicastLock?.release()

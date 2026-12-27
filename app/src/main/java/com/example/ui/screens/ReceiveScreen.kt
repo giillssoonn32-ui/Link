@@ -40,7 +40,13 @@ import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.Wifi
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Headphones
+import androidx.compose.material.icons.outlined.Smartphone
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -120,10 +126,18 @@ fun ReceiveScreen(
     modifier: Modifier = Modifier
 ) {
     var showPinFallback by rememberSaveable { mutableStateOf(false) }
+    var showOtherBtDevices by rememberSaveable { mutableStateOf(false) }
 
     val btPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { onRefreshRadios() }
+
+    val isConnected = state.remoteManifest != null && state.connectedProtocol != null
+    LaunchedEffect(state.protocol, isConnected) {
+        if (!isConnected && state.protocol == TransportProtocol.WIFI) {
+            onStartWifiScan()
+        }
+    }
 
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         LazyColumn(
@@ -490,6 +504,84 @@ fun ReceiveScreen(
                 item {
                     AnimatedVisibility(visible = state.protocol == TransportProtocol.WIFI) {
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            SectionHeader(
+                                title = "Aparelhos na mesma rede",
+                                subtitle = when {
+                                    isDiscoveringWifi && discoveredWifiPeers.isEmpty() -> "Procurando celulares com NexoLocal no Wi-Fi..."
+                                    discoveredWifiPeers.isNotEmpty() -> "${discoveredWifiPeers.size} aparelho(s) encontrado(s) · toque para convidar"
+                                    else -> "Mesmo Wi-Fi ou Hotspot"
+                                },
+                                trailing = {
+                                    OutlinedButton(
+                                        onClick = if (isDiscoveringWifi) onStopWifiScan else onStartWifiScan,
+                                        modifier = Modifier.testTag("receive_wifi_scan_button")
+                                    ) {
+                                        Icon(
+                                            if (isDiscoveringWifi) Icons.Outlined.Stop else Icons.Outlined.Radar,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(if (isDiscoveringWifi) "Parar" else "Buscar")
+                                    }
+                                }
+                            )
+
+                            if (isDiscoveringWifi) {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+
+                            if (!radioStatus.isWifiConnected) {
+                                MessageBanner(
+                                    text = "Conecte este celular ao mesmo Wi-Fi ou Hotspot do outro aparelho para encontrá-lo.",
+                                    isError = true
+                                )
+                            } else if (!radioStatus.localWifiIp.isNullOrBlank()) {
+                                Text(
+                                    text = "Seu IP nesta rede: ${radioStatus.localWifiIp}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = MonoFontFamily,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            if (discoveredWifiPeers.isEmpty()) {
+                                IllustratedEmptyCard(
+                                    drawableRes = R.drawable.img_empty_devices_1798337282435,
+                                    title = if (isDiscoveringWifi) "Procurando na rede..." else "Nenhum celular encontrado ainda",
+                                    description = "No outro celular, abra o NexoLocal em Compartilhar > Iniciar Wi-Fi (no mesmo Wi-Fi ou Hotspot) e toque em Buscar."
+                                )
+                            } else {
+                                discoveredWifiPeers.forEach { peer ->
+                                    Card(
+                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("wifi_peer_${peer.host}")
+                                            .clickable { onSelectWifiPeer(peer) }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(14.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            Icon(Icons.Outlined.Wifi, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(peer.serviceName, style = MaterialTheme.typography.titleSmall)
+                                                Text(
+                                                    "${peer.host}:${peer.port}",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontFamily = MonoFontFamily,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            Text("Convidar", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                                        }
+                                    }
+                                }
+                            }
+
                             Card(
                                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -500,7 +592,7 @@ fun ReceiveScreen(
                                     verticalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     Text(
-                                        text = "Convidar celular por IP",
+                                        text = "Ou convidar pelo IP manual",
                                         style = MaterialTheme.typography.titleMedium
                                     )
                                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -553,62 +645,6 @@ fun ReceiveScreen(
                                     }
                                 }
                             }
-
-                            SectionHeader(
-                                title = "Descoberta automática (NSD)",
-                                subtitle = if (isDiscoveringWifi) "Buscando celulares com NexoLocal..." else "Mesmo Wi-Fi ou Hotspot",
-                                trailing = {
-                                    OutlinedButton(
-                                        onClick = if (isDiscoveringWifi) onStopWifiScan else onStartWifiScan,
-                                        modifier = Modifier.testTag("receive_wifi_scan_button")
-                                    ) {
-                                        Icon(
-                                            if (isDiscoveringWifi) Icons.Outlined.Stop else Icons.Outlined.Radar,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(if (isDiscoveringWifi) "Parar" else "Buscar")
-                                    }
-                                }
-                            )
-
-                            if (discoveredWifiPeers.isEmpty()) {
-                                IllustratedEmptyCard(
-                                    drawableRes = R.drawable.img_empty_devices_1798337282435,
-                                    title = if (isDiscoveringWifi) "Procurando na rede..." else "Nenhum aparelho detectado",
-                                    description = "Ative o modo Compartilhar no celular secundário ou digite o IP manualmente acima."
-                                )
-                            } else {
-                                discoveredWifiPeers.forEach { peer ->
-                                    Card(
-                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("wifi_peer_${peer.host}")
-                                            .clickable { onSelectWifiPeer(peer) }
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(14.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                        ) {
-                                            Icon(Icons.Outlined.Wifi, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(peer.serviceName, style = MaterialTheme.typography.titleSmall)
-                                                Text(
-                                                    "${peer.host}:${peer.port}",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    fontFamily = MonoFontFamily,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                            Text("Convidar", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                                        }
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -655,9 +691,17 @@ fun ReceiveScreen(
                                     }
                                 }
                             } else {
+                                val phonePeers = pairedBluetoothPeers.filter { it.isPhone }
+                                val otherPeers = pairedBluetoothPeers.filterNot { it.isPhone }
+
+                                MessageBanner(
+                                    text = "No outro celular, abra o NexoLocal em Compartilhar > Iniciar BT antes de tocar em Convidar.",
+                                    isError = false
+                                )
+
                                 SectionHeader(
-                                    title = "Dispositivos pareados",
-                                    subtitle = if (radioStatus.isBluetoothEnabled) "Toque para conectar via RFCOMM" else "Ative o Bluetooth do celular",
+                                    title = "Celulares pareados",
+                                    subtitle = if (radioStatus.isBluetoothEnabled) "Toque no celular destino para enviar o convite" else "Ative o Bluetooth do celular",
                                     trailing = {
                                         IconButton(
                                             onClick = onRefreshRadios,
@@ -668,50 +712,116 @@ fun ReceiveScreen(
                                     }
                                 )
 
-                                if (pairedBluetoothPeers.isEmpty()) {
+                                val primaryBtList = if (phonePeers.isNotEmpty()) phonePeers else pairedBluetoothPeers
+                                if (primaryBtList.isEmpty()) {
                                     IllustratedEmptyCard(
                                         drawableRes = R.drawable.img_empty_devices_1798337282435,
                                         title = "Nenhum aparelho Bluetooth pareado",
                                         description = "Pareie os dois celulares nas configurações do Android primeiro e depois toque em atualizar."
                                     )
                                 } else {
-                                    pairedBluetoothPeers.forEach { peer ->
+                                    primaryBtList.forEach { peer ->
                                         Card(
                                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .testTag("bt_peer_${peer.address}")
-                                                    .clickable(enabled = !state.isConnecting && !state.isAwaitingInviteApproval) {
-                                                        if (showPinFallback && state.pin.length >= 4) {
-                                                            onConnectBluetooth(peer)
-                                                        } else {
-                                                            onSendBluetoothInvite(peer)
-                                                        }
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f)),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("bt_peer_${peer.address}")
+                                                .clickable(enabled = !state.isConnecting && !state.isAwaitingInviteApproval) {
+                                                    if (showPinFallback && state.pin.length >= 4) {
+                                                        onConnectBluetooth(peer)
+                                                    } else {
+                                                        onSendBluetoothInvite(peer)
                                                     }
+                                                }
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(14.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp)
                                             ) {
-                                                Row(
-                                                    modifier = Modifier.padding(14.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                                Icon(
+                                                    if (peer.isPhone) Icons.Outlined.Smartphone else Icons.Outlined.Bluetooth,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.tertiary
+                                                )
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(peer.name, style = MaterialTheme.typography.titleSmall)
+                                                    Text(
+                                                        peer.address,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        fontFamily = MonoFontFamily,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                                Text(
+                                                    if (showPinFallback && state.pin.length >= 4) "PIN" else "Convidar",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    color = MaterialTheme.colorScheme.tertiary
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (phonePeers.isNotEmpty() && otherPeers.isNotEmpty()) {
+                                    TextButton(
+                                        onClick = { showOtherBtDevices = !showOtherBtDevices },
+                                        modifier = Modifier.testTag("receive_bt_toggle_others_button")
+                                    ) {
+                                        Icon(
+                                            if (showOtherBtDevices) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Outros pareados (${otherPeers.size}) — som, carro, fone")
+                                    }
+                                    AnimatedVisibility(visible = showOtherBtDevices) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            otherPeers.forEach { peer ->
+                                                Card(
+                                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .testTag("bt_peer_${peer.address}")
+                                                        .clickable(enabled = !state.isConnecting && !state.isAwaitingInviteApproval) {
+                                                            if (showPinFallback && state.pin.length >= 4) {
+                                                                onConnectBluetooth(peer)
+                                                            } else {
+                                                                onSendBluetoothInvite(peer)
+                                                            }
+                                                        }
                                                 ) {
-                                                    Icon(Icons.Outlined.Bluetooth, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary)
-                                                    Column(modifier = Modifier.weight(1f)) {
-                                                        Text(peer.name, style = MaterialTheme.typography.titleSmall)
+                                                    Row(
+                                                        modifier = Modifier.padding(14.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                                    ) {
+                                                        Icon(
+                                                            Icons.Outlined.Headphones,
+                                                            contentDescription = null,
+                                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                        Column(modifier = Modifier.weight(1f)) {
+                                                            Text(peer.name, style = MaterialTheme.typography.titleSmall)
+                                                            Text(
+                                                                peer.address,
+                                                                style = MaterialTheme.typography.bodySmall,
+                                                                fontFamily = MonoFontFamily,
+                                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                            )
+                                                        }
                                                         Text(
-                                                            peer.address,
-                                                            style = MaterialTheme.typography.bodySmall,
-                                                            fontFamily = MonoFontFamily,
+                                                            "Convidar",
+                                                            style = MaterialTheme.typography.labelLarge,
                                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                                         )
                                                     }
-                                                    Text(
-                                                        if (showPinFallback && state.pin.length >= 4) "PIN" else "Convidar",
-                                                        style = MaterialTheme.typography.labelLarge,
-                                                        color = MaterialTheme.colorScheme.tertiary
-                                                    )
                                                 }
                                             }
+                                        }
                                     }
                                 }
                             }

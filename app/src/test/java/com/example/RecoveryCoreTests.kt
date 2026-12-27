@@ -147,4 +147,45 @@ class RecoveryCoreTests {
         assertEquals("arquivo", com.example.network.ArchiveEntryNamer.uniqueName("", used))
         assertEquals("arquivo_2", com.example.network.ArchiveEntryNamer.uniqueName("", used))
     }
+
+    @Test
+    fun networkDiagnostics_extractsSubnetPrefixesAndParsesPingJson() {
+        val prefixes = com.example.network.NetworkDiagnostics.extractSubnetPrefixes(
+            listOf("192.168.1.42", "192.168.1.50", "10.0.0.7", "invalid")
+        )
+        assertEquals(listOf("192.168.1.", "10.0.0."), prefixes)
+
+        val nexoPeer = com.example.network.NetworkDiagnostics.parsePingPeerJson(
+            """{"app":"NexoLocal","deviceName":"Samsung SM-M526B","fileCount":3}""",
+            "192.168.1.15",
+            8473
+        )
+        assertEquals("Samsung SM-M526B", nexoPeer?.serviceName)
+        assertEquals("192.168.1.15", nexoPeer?.host)
+
+        val legacyPeer = com.example.network.NetworkDiagnostics.parsePingPeerJson(
+            """{"app":"ResgateLink","deviceName":"Motorola moto g34 5G"}""",
+            "192.168.1.16",
+            8473
+        )
+        assertEquals("Motorola moto g34 5G", legacyPeer?.serviceName)
+
+        val unrelated = com.example.network.NetworkDiagnostics.parsePingPeerJson(
+            """{"app":"OtherApp","deviceName":"Router"}""",
+            "192.168.1.1",
+            8473
+        )
+        assertEquals(null, unrelated)
+    }
+
+    @Test
+    fun bluetoothTransferManager_mapsRawSocketErrorsToFriendlyPortuguese() {
+        val msg = com.example.network.BluetoothTransferManager.friendlyBluetoothError(
+            "read failed, socket might closed or timeout, read ret: -1",
+            "M52"
+        )
+        assertTrue(msg.contains("M52"))
+        assertTrue(msg.contains("Iniciar BT"))
+        assertTrue(!msg.contains("read ret: -1"))
+    }
 }

@@ -118,7 +118,8 @@ data class DiscoveredWifiPeer(
 
 data class PairedBluetoothPeer(
     val name: String,
-    val address: String
+    val address: String,
+    val isPhone: Boolean = false
 )
 
 data class ActiveTransfer(

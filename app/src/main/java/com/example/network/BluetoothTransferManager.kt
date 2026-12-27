@@ -2,6 +2,8 @@ package com.example.network
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
@@ -19,7 +21,7 @@ import com.example.model.formatByteSize
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.DataInputStream
@@ -39,13 +41,31 @@ class BluetoothTransferManager(
     companion object {
         const val SERVICE_NAME = "NexoLocalBT"
         val SERVICE_UUID: UUID = UUID.fromString("8e7b2e10-9f41-4c23-a3a7-52b0d891e104")
+        val INSECURE_SERVICE_UUID: UUID = UUID.fromString("8e7b2e10-9f41-4c23-a3a7-52b0d891e105")
+
+        internal fun friendlyBluetoothError(rawMessage: String?, deviceName: String): String {
+            val msg = rawMessage.orEmpty().lowercase()
+            return when {
+                msg.contains("read failed") || msg.contains("socket might closed") || msg.contains("refused") || msg.contains("service discovery") ->
+                    "Não foi possível conectar a $deviceName. Confira se o NexoLocal está aberto nesse celular em Compartilhar > Iniciar BT e se ambos estão próximos."
+                msg.contains("permission") || msg.contains("denied") ->
+                    "Permissão de Bluetooth necessária. Libere Dispositivos Próximos nas configurações."
+                msg.contains("indisponível") || msg.contains("disabled") ->
+                    "Ative o Bluetooth dos dois celulares e tente novamente."
+                rawMessage.isNullOrBlank() ->
+                    "Falha na conexão Bluetooth com $deviceName."
+                else -> rawMessage
+            }
+        }
     }
 
     private val bluetoothAdapter: BluetoothAdapter?
         get() = context.getSystemService(BluetoothManager::class.java)?.adapter
 
-    private var serverSocket: BluetoothServerSocket? = null
-    private var serverJob: Job? = null
+    private var secureServerSocket: BluetoothServerSocket? = null
+    private var insecureServerSocket: BluetoothServerSocket? = null
+    private var secureServerJob: Job? = null
+    private var insecureServerJob: Job? = null
     private val sharedFiles = CopyOnWriteArrayList<LocalSharedFile>()
 
     @Volatile
@@ -67,11 +87,15 @@ class BluetoothTransferManager(
         if (!adapter.isEnabled) return emptyList()
         return runCatching {
             adapter.bondedDevices.map { device ->
+                val isPhone = runCatching {
+                    device.bluetoothClass?.majorDeviceClass == BluetoothClass.Device.Major.PHONE
+                }.getOrDefault(false)
                 PairedBluetoothPeer(
                     name = device.name ?: "Dispositivo Bluetooth",
-                    address = device.address
+                    address = device.address,
+                    isPhone = isPhone
                 )
-            }.sortedBy { it.name.lowercase() }
+            }.sortedWith(compareByDescending<PairedBluetoothPeer> { it.isPhone }.thenBy { it.name.lowercase() })
         }.getOrDefault(emptyList())
     }
 
@@ -89,32 +113,61 @@ class BluetoothTransferManager(
         }
 
         pairingPin = pin
-        return runCatching {
-            val ss = adapter.listenUsingRfcommWithServiceRecord(SERVICE_NAME, SERVICE_UUID)
-            serverSocket = ss
-            isServerRunning = true
-            serverJob = scope.launch(Dispatchers.IO) {
-                onServerEvent("Servidor Bluetooth RFCOMM aguardando convites.")
-                while (isActive) {
-                    val socket = try {
-                        ss.accept()
-                    } catch (_: Exception) {
-                        break
-                    }
-                    launch(Dispatchers.IO) {
-                        handleServerClient(socket)
-                    }
-                }
+        val secureRes = runCatching {
+            adapter.listenUsingRfcommWithServiceRecord(SERVICE_NAME, SERVICE_UUID)
+        }
+        val insecureRes = runCatching {
+            adapter.listenUsingInsecureRfcommWithServiceRecord("${SERVICE_NAME}Open", INSECURE_SERVICE_UUID)
+        }
+
+        val secureSocket = secureRes.getOrNull()
+        val insecureSocket = insecureRes.getOrNull()
+        if (secureSocket == null && insecureSocket == null) {
+            val err = secureRes.exceptionOrNull() ?: insecureRes.exceptionOrNull()
+            return Result.failure(err ?: IllegalStateException("Não foi possível iniciar o servidor Bluetooth."))
+        }
+
+        secureServerSocket = secureSocket
+        insecureServerSocket = insecureSocket
+        isServerRunning = true
+        onServerEvent("Servidor Bluetooth RFCOMM aguardando convites.")
+
+        if (secureSocket != null) {
+            secureServerJob = scope.launch(Dispatchers.IO) {
+                acceptLoop(secureSocket)
+            }
+        }
+        if (insecureSocket != null) {
+            insecureServerJob = scope.launch(Dispatchers.IO) {
+                acceptLoop(insecureSocket)
+            }
+        }
+        return Result.success(Unit)
+    }
+
+    private suspend fun acceptLoop(ss: BluetoothServerSocket) {
+        while (isServerRunning) {
+            val socket = try {
+                ss.accept()
+            } catch (_: Exception) {
+                break
+            }
+            scope.launch(Dispatchers.IO) {
+                handleServerClient(socket)
             }
         }
     }
 
     fun stopServer() {
         isServerRunning = false
-        serverJob?.cancel()
-        serverJob = null
-        runCatching { serverSocket?.close() }
-        serverSocket = null
+        secureServerJob?.cancel()
+        insecureServerJob?.cancel()
+        secureServerJob = null
+        insecureServerJob = null
+        runCatching { secureServerSocket?.close() }
+        runCatching { insecureServerSocket?.close() }
+        secureServerSocket = null
+        insecureServerSocket = null
     }
 
     private fun isCredentialValid(credential: String): Boolean {
@@ -151,6 +204,7 @@ class BluetoothTransferManager(
                             output.writeUTF(decision.status.name)
                         }
                         output.flush()
+                        delay(150L)
                     }
                 }
 
@@ -180,6 +234,7 @@ class BluetoothTransferManager(
                     output.writeUTF("OK")
                     output.writeUTF(manifest.toJson().toString())
                     output.flush()
+                    delay(150L)
                     onServerEvent("Lista enviada via Bluetooth (${sharedFiles.size} item(ns)).")
                 }
 
@@ -228,6 +283,38 @@ class BluetoothTransferManager(
     }
 
     @SuppressLint("MissingPermission")
+    private suspend fun connectRfcommSocket(adapter: BluetoothAdapter, device: BluetoothDevice): BluetoothSocket {
+        runCatching { adapter.cancelDiscovery() }
+        val strategies: List<() -> BluetoothSocket> = listOf(
+            { device.createRfcommSocketToServiceRecord(SERVICE_UUID) },
+            { device.createInsecureRfcommSocketToServiceRecord(INSECURE_SERVICE_UUID) },
+            { device.createInsecureRfcommSocketToServiceRecord(SERVICE_UUID) }
+        )
+        var lastError: Exception? = null
+        for ((idx, createSocket) in strategies.withIndex()) {
+            val socket = try {
+                createSocket()
+            } catch (e: Exception) {
+                lastError = e
+                continue
+            }
+            try {
+                socket.connect()
+                return socket
+            } catch (e: Exception) {
+                lastError = e
+                runCatching { socket.close() }
+                if (idx < strategies.lastIndex) {
+                    delay(250L)
+                    runCatching { adapter.cancelDiscovery() }
+                }
+            }
+        }
+        val label = runCatching { device.name }.getOrNull().orEmpty().ifBlank { "este aparelho" }
+        throw IllegalStateException(friendlyBluetoothError(lastError?.message, label), lastError)
+    }
+
+    @SuppressLint("MissingPermission")
     suspend fun sendInviteAndAwaitDecision(
         deviceAddress: String,
         requestId: String,
@@ -238,11 +325,10 @@ class BluetoothTransferManager(
                 error("Permissão de Bluetooth necessária.")
             }
             val adapter = bluetoothAdapter ?: error("Bluetooth indisponível.")
+            if (!adapter.isEnabled) error("Ative o Bluetooth dos dois celulares e tente novamente.")
             val device = adapter.getRemoteDevice(deviceAddress)
-            adapter.cancelDiscovery()
-            val socket = device.createRfcommSocketToServiceRecord(SERVICE_UUID)
+            val socket = connectRfcommSocket(adapter, device)
             socket.use { s ->
-                s.connect()
                 val output = DataOutputStream(s.outputStream)
                 val input = DataInputStream(s.inputStream)
                 val safeName = deviceName.replace(":", " ")
@@ -270,11 +356,10 @@ class BluetoothTransferManager(
                     error("Permissão de Bluetooth necessária.")
                 }
                 val adapter = bluetoothAdapter ?: error("Bluetooth indisponível.")
+                if (!adapter.isEnabled) error("Ative o Bluetooth dos dois celulares e tente novamente.")
                 val device = adapter.getRemoteDevice(deviceAddress)
-                adapter.cancelDiscovery()
-                val socket = device.createRfcommSocketToServiceRecord(SERVICE_UUID)
+                val socket = connectRfcommSocket(adapter, device)
                 socket.use { s ->
-                    s.connect()
                     val output = DataOutputStream(s.outputStream)
                     val input = DataInputStream(s.inputStream)
                     output.writeUTF("LIST:${credential.trim()}")
@@ -300,12 +385,11 @@ class BluetoothTransferManager(
                 error("Permissão de Bluetooth necessária.")
             }
             val adapter = bluetoothAdapter ?: error("Bluetooth indisponível.")
+            if (!adapter.isEnabled) error("Ative o Bluetooth dos dois celulares e tente novamente.")
             val device = adapter.getRemoteDevice(deviceAddress)
-            adapter.cancelDiscovery()
             val startTime = System.currentTimeMillis()
-            val socket = device.createRfcommSocketToServiceRecord(SERVICE_UUID)
+            val socket = connectRfcommSocket(adapter, device)
             socket.use { s ->
-                s.connect()
                 val output = DataOutputStream(s.outputStream)
                 val input = DataInputStream(s.inputStream)
                 output.writeUTF("GET:${credential.trim()}:${item.id}")

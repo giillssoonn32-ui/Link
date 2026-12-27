@@ -11,13 +11,22 @@ import android.os.Environment
 import android.os.StatFs
 import androidx.core.content.ContextCompat
 import com.example.model.DeviceRadioStatus
+import com.example.model.DiscoveredWifiPeer
 import com.example.model.ProbeResult
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
+import java.net.URL
 
 data class NetworkEndpointInfo(
     val label: String,
@@ -144,4 +153,100 @@ object NetworkDiagnostics {
                 )
             }
         }
+
+    internal fun extractSubnetPrefixes(localIps: List<String>): List<String> {
+        return localIps.mapNotNull { ip ->
+            val parts = ip.trim().split(".")
+            if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }) {
+                "${parts[0]}.${parts[1]}.${parts[2]}."
+            } else null
+        }.distinct()
+    }
+
+    internal fun parsePingPeerJson(rawJson: String, host: String, port: Int): DiscoveredWifiPeer? {
+        return runCatching {
+            val obj = JSONObject(rawJson)
+            val app = obj.optString("app", "")
+            if (!app.equals("NexoLocal", ignoreCase = true) &&
+                !app.equals("ResgateLink", ignoreCase = true)
+            ) {
+                return null
+            }
+            val deviceName = obj.optString("deviceName", "").trim().ifBlank { "Celular NexoLocal" }
+            DiscoveredWifiPeer(
+                serviceName = deviceName,
+                host = host,
+                port = port
+            )
+        }.getOrNull()
+    }
+
+    suspend fun scanLocalWifiPeers(
+        port: Int = TransferProtocolServer.DEFAULT_PORT,
+        onPeerFound: (DiscoveredWifiPeer) -> Unit
+    ): List<DiscoveredWifiPeer> = withContext(Dispatchers.IO) {
+        val localIps = findAllLocalIpv4Addresses().map { it.ipAddress }.toSet()
+        val prefixes = extractSubnetPrefixes(localIps.toList())
+        if (prefixes.isEmpty()) return@withContext emptyList()
+
+        val candidates = buildList {
+            for (prefix in prefixes) {
+                // Prioritize gateway .1 first so Hotspot peers appear almost instantly.
+                val gateway = "${prefix}1"
+                if (gateway !in localIps) add(gateway)
+                for (hostOctet in 2..254) {
+                    val ip = "$prefix$hostOctet"
+                    if (ip !in localIps) add(ip)
+                }
+            }
+        }.distinct()
+
+        val semaphore = Semaphore(32)
+        val found = mutableListOf<DiscoveredWifiPeer>()
+
+        coroutineScope {
+            candidates.map { ip ->
+                async {
+                    semaphore.withPermit {
+                        val peer = probeNexoLocalPing(ip, port)
+                        if (peer != null) {
+                            synchronized(found) { found.add(peer) }
+                            onPeerFound(peer)
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+
+        found.distinctBy { "${it.host}:${it.port}" }
+    }
+
+    private fun probeNexoLocalPing(host: String, port: Int): DiscoveredWifiPeer? {
+        val tcpOk = try {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(host, port), 320)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+        if (!tcpOk) return null
+
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL("http://$host:$port/api/ping").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 600
+                readTimeout = 900
+                requestMethod = "GET"
+                useCaches = false
+            }
+            if (conn.responseCode !in 200..299) return null
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            parsePingPeerJson(body, host, port)
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
 }
