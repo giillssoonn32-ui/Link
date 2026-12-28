@@ -18,6 +18,7 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStream
 import java.net.ServerSocket
 import java.net.Socket
@@ -37,7 +38,8 @@ class TransferProtocolServer(
     private val scope: CoroutineScope,
     private val onEvent: (String) -> Unit,
     private val onOutgoingProgress: (fileName: String?, sentBytes: Long, totalBytes: Long) -> Unit = { _, _, _ -> },
-    private val onIncomingUploadSaved: (fileName: String, sizeBytes: Long, category: FileCategory, savedUri: String, peerAddress: String) -> Unit = { _, _, _, _, _ -> }
+    private val onIncomingUploadSaved: (fileName: String, sizeBytes: Long, category: FileCategory, savedUri: String, peerAddress: String) -> Unit = { _, _, _, _, _ -> },
+    private val apkFileProvider: () -> File? = { null }
 ) {
     companion object {
         const val DEFAULT_PORT = 8473
@@ -408,6 +410,26 @@ class TransferProtocolServer(
                     streamArchiveZip(out, filesToZip, method == "HEAD")
                 }
 
+                path == "/api/app.apk" -> {
+                    if (!isAuthorized) {
+                        sendText(out, 403, "Forbidden", "text/plain; charset=utf-8", "PIN inválido ou acesso não autorizado.")
+                        return
+                    }
+                    val apkFile = apkFileProvider()?.takeIf { it.exists() && it.canRead() && it.length() > 0L }
+                    if (apkFile == null) {
+                        sendText(
+                            out,
+                            404,
+                            "Not Found",
+                            "text/plain; charset=utf-8",
+                            "APK único não disponível neste aparelho. Baixe em ${AppUpdateChecker.DEFAULT_ACTIONS_URL}"
+                        )
+                        return
+                    }
+                    val remoteIp = s.inetAddress?.hostAddress ?: "Wi-Fi"
+                    streamApkFile(out, apkFile, method == "HEAD", remoteIp)
+                }
+
                 path == "/" || path == "/index.html" -> {
                     sendText(out, 200, "OK", "text/html; charset=utf-8", buildPortalHtml(providedPin))
                 }
@@ -550,6 +572,48 @@ class TransferProtocolServer(
         }.toMap()
     }
 
+    private fun streamApkFile(
+        out: BufferedOutputStream,
+        apkFile: File,
+        headOnly: Boolean,
+        remoteIp: String
+    ) {
+        val total = apkFile.length()
+        val headers = buildString {
+            append("HTTP/1.1 200 OK\r\n")
+            append("Content-Type: application/vnd.android.package-archive\r\n")
+            append("Content-Disposition: attachment; filename=\"NexoLocal.apk\"\r\n")
+            append("Content-Length: $total\r\n")
+            append("Cache-Control: no-store\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        out.write(headers.toByteArray(Charsets.UTF_8))
+        if (!headOnly) {
+            val buf = ByteArray(32 * 1024)
+            var sent = 0L
+            var lastReport = 0L
+            try {
+                apkFile.inputStream().use { input ->
+                    while (true) {
+                        val r = input.read(buf)
+                        if (r <= 0) break
+                        out.write(buf, 0, r)
+                        sent += r
+                        val now = System.currentTimeMillis()
+                        if (now - lastReport >= 120L) {
+                            lastReport = now
+                            onOutgoingProgress("Enviando app: NexoLocal.apk", sent, total)
+                        }
+                    }
+                }
+                onEvent("APK enviado pelo link para $remoteIp (${formatByteSize(sent)}).")
+            } finally {
+                onOutgoingProgress(null, 0L, 0L)
+            }
+        }
+        out.flush()
+    }
+
     private fun buildPortalHtml(providedPin: String): String {
         val unlocked = providedPin == pairingPin
         val deviceModel = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
@@ -561,8 +625,8 @@ class TransferProtocolServer(
         val bodyContent = if (!unlocked) {
             """
             <div style="margin-top:20px;padding:18px;border-radius:16px;background:#161E22;border:1px solid #2A363D;">
-              <div style="font-weight:700;font-size:16px;color:#DEE6E9;">Digite o PIN exibido neste celular</div>
-              <p style="margin:6px 0 14px 0;font-size:13px;color:#B8C6CA;">Depois de entrar, você poderá <b>enviar fotos, vídeos e documentos</b> deste aparelho para o $escapedDevice ou baixar os itens compartilhados.</p>
+              <div style="font-weight:700;font-size:16px;color:#DEE6E9;">Digite o PIN exibido no $escapedDevice</div>
+              <p style="margin:6px 0 14px 0;font-size:13px;color:#B8C6CA;">Depois de entrar, você poderá <b>baixar e instalar o NexoLocal</b> neste aparelho para que o $escapedDevice faça a varredura das suas pastas pelo Wi-Fi ou Bluetooth — sem cabo USB.</p>
               <form method="get" action="/" style="display:flex;gap:10px;flex-wrap:wrap;">
                 <input name="pin" type="password" inputmode="numeric" maxlength="6" placeholder="PIN" required
                   style="flex:1;min-width:140px;padding:14px;border-radius:12px;border:1px solid #38464B;background:#0D1316;color:#DEE6E9;font-size:20px;letter-spacing:5px;text-align:center;" />
@@ -576,18 +640,52 @@ class TransferProtocolServer(
         } else {
             val encodedPin = URLEncoder.encode(pairingPin, "UTF-8")
             val jsPin = pairingPin.filter { it.isDigit() }
-            val uploadBox = """
+            val apkFile = apkFileProvider()?.takeIf { it.exists() && it.canRead() && it.length() > 0L }
+            val apkSizeLabel = apkFile?.let { formatByteSize(it.length()) }
+            val installActionHtml = if (apkFile != null) {
+                """
+                <a href="/api/app.apk?pin=$encodedPin"
+                   style="display:block;text-align:center;text-decoration:none;margin-top:12px;padding:16px 18px;border-radius:14px;background:#4CDADD;color:#00373A;font-weight:800;font-size:16px;">
+                  Baixar NexoLocal para instalar (${apkSizeLabel ?: "APK"})
+                </a>
+                <div style="margin-top:8px;font-size:12px;color:#B8C6CA;text-align:center;">
+                  Ou, se preferir: <a href="${AppUpdateChecker.DEFAULT_ACTIONS_URL}" style="color:#9CF1F3;">abrir página do GitHub</a>
+                </div>
+                """.trimIndent()
+            } else {
+                """
+                <a href="${AppUpdateChecker.DEFAULT_ACTIONS_URL}"
+                   style="display:block;text-align:center;text-decoration:none;margin-top:12px;padding:16px 18px;border-radius:14px;background:#4CDADD;color:#00373A;font-weight:800;font-size:16px;">
+                  Baixar NexoLocal no GitHub
+                </a>
+                """.trimIndent()
+            }
+
+            val installCard = """
             <div style="margin-top:20px;padding:18px;border-radius:16px;background:#122528;border:1.5px solid #4CDADD;">
-              <div style="font-size:11px;letter-spacing:1.2px;color:#4CDADD;font-weight:700;">ENVIAR PARA $escapedDevice</div>
-              <h2 style="margin:6px 0 6px 0;font-size:19px;color:#F0F6F7;">Enviar arquivos deste celular</h2>
-              <p style="margin:0 0 14px 0;font-size:13px;color:#B8C6CA;">Escolha fotos, vídeos ou documentos. Eles serão salvos direto em <b>Pictures / Movies / Downloads &gt; NexoLocal</b> no celular principal.</p>
+              <div style="font-size:11px;letter-spacing:1.2px;color:#4CDADD;font-weight:700;">PASSO PRINCIPAL · VARREDURA PELO $escapedDevice</div>
+              <h2 style="margin:6px 0 6px 0;font-size:20px;color:#F0F6F7;">Instalar NexoLocal neste celular</h2>
+              <p style="margin:0 0 10px 0;font-size:13px;color:#DEE6E9;">
+                1. Toque no botão abaixo e confirme <b>Instalar</b> no Android.<br/>
+                2. Abra o NexoLocal aqui em <b>Compartilhar</b>, autorize as pastas (<b>DCIM</b>, <b>Download</b>) e ligue <b>Wi-Fi + BT juntos</b>.<br/>
+                3. No $escapedDevice, abra a aba <b>Secundário</b> e faça a varredura para resgatar tudo sem cabo USB.
+              </p>
+              $installActionHtml
+            </div>
+            """.trimIndent()
+
+            val uploadBox = """
+            <div style="margin-top:18px;padding:18px;border-radius:16px;background:#161E22;border:1px solid #2A363D;">
+              <div style="font-size:11px;letter-spacing:1.2px;color:#B8C6CA;font-weight:700;">OPCIONAL · SEM INSTALAR O APP</div>
+              <h3 style="margin:6px 0 6px 0;font-size:16px;color:#F0F6F7;">Enviar arquivos direto pelo navegador</h3>
+              <p style="margin:0 0 12px 0;font-size:13px;color:#B8C6CA;">Se conseguir selecionar arquivos neste aparelho, eles vão direto para <b>Pictures / Movies / Downloads &gt; NexoLocal</b> no $escapedDevice.</p>
               <input id="fileInput" type="file" multiple
-                style="display:block;width:100%;box-sizing:border-box;padding:12px;border-radius:12px;border:1px dashed #4CDADD;background:#0D1316;color:#DEE6E9;font-size:14px;" />
+                style="display:block;width:100%;box-sizing:border-box;padding:12px;border-radius:12px;border:1px dashed #38464B;background:#0D1316;color:#DEE6E9;font-size:14px;" />
               <button id="uploadBtn" type="button"
-                style="margin-top:12px;width:100%;padding:14px;border-radius:12px;border:none;background:#4CDADD;color:#00373A;font-weight:700;font-size:15px;cursor:pointer;">
-                Enviar arquivos agora
+                style="margin-top:10px;width:100%;padding:12px;border-radius:12px;border:1px solid #4CDADD;background:#1F2A30;color:#4CDADD;font-weight:700;font-size:14px;cursor:pointer;">
+                Enviar arquivos selecionados
               </button>
-              <div id="uploadStatus" style="margin-top:12px;font-size:13px;color:#B8C6CA;word-break:break-word;"></div>
+              <div id="uploadStatus" style="margin-top:10px;font-size:13px;color:#B8C6CA;word-break:break-word;"></div>
               <div id="uploadList" style="margin-top:8px;display:flex;flex-direction:column;gap:6px;"></div>
             </div>
             <script>
@@ -646,7 +744,7 @@ class TransferProtocolServer(
             """.trimIndent()
 
             val downloadSection = if (sharedFiles.isEmpty()) {
-                """<p style="color:#8E9FA5;font-size:13px;margin-top:20px;">Nenhum arquivo foi colocado para download por $escapedDevice no momento. Você já pode usar a caixa acima para enviar arquivos.</p>"""
+                ""
             } else {
                 val zipBanner = if (sharedFiles.size >= 2) {
                     """
@@ -679,7 +777,7 @@ class TransferProtocolServer(
                 </div>
                 """.trimIndent()
             }
-            uploadBox + "\n" + downloadSection
+            installCard + "\n" + uploadBox + "\n" + downloadSection
         }
 
         return """

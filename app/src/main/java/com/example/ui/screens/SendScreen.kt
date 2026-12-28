@@ -298,12 +298,13 @@ fun SendScreen(
                                     }
                                     IconButton(
                                         onClick = {
-                                            val shareText = "Link do Portal NexoLocal (envie ou baixe arquivos pelo navegador):\nEndereço: $portalUrl\nPIN: ${state.pairingPin}\nID deste celular: ${state.deviceId}\n\nAbra o endereço no navegador, digite o PIN e escolha os arquivos para enviar direto para cá."
+                                            val directLink = "$portalUrl/?pin=${state.pairingPin}"
+                                            val shareText = "NexoLocal — abra este link no Chrome (no mesmo Wi-Fi) para enviar arquivos direto para este celular:\n$directLink\n\nSe pedir PIN: ${state.pairingPin}\nID deste celular: ${state.deviceId}\n\nImportante: aceitar o arquivo .html no Bluetooth apenas salva o texto. Abra o link acima no navegador do outro celular."
                                             val intent = Intent(Intent.ACTION_SEND).apply {
                                                 type = "text/plain"
                                                 putExtra(Intent.EXTRA_TEXT, shareText)
                                             }
-                                            context.startActivity(Intent.createChooser(intent, "Enviar link do portal e PIN"))
+                                            context.startActivity(Intent.createChooser(intent, "Enviar link do portal (Chrome) e PIN"))
                                         },
                                         modifier = Modifier.testTag("sender_share_url_button")
                                     ) {
@@ -401,6 +402,39 @@ fun SendScreen(
                                             fontFamily = MonoFontFamily,
                                             color = MaterialTheme.colorScheme.onSurface
                                         )
+                                    }
+                                    Text(
+                                        text = "No outro celular (mesmo Wi-Fi), abra o link abaixo no Chrome para baixar e instalar o NexoLocal — aceitar o arquivo .html no Bluetooth não instala sozinho.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    if (portalUrl != null) {
+                                        Spacer(Modifier.height(6.dp))
+                                        FilledTonalButton(
+                                            onClick = {
+                                                if (!state.isWifiServerRunning) {
+                                                    onStartWifiServer()
+                                                }
+                                                val directPortal = "$portalUrl/?pin=${state.pairingPin}"
+                                                val directApk = "$portalUrl/api/app.apk?pin=${state.pairingPin}"
+                                                val shareText = "Instale o NexoLocal no celular secundário (mesmo Wi-Fi):\n\n1. Abrir página de instalação:\n$directPortal\n\n2. Link direto do app (APK):\n$directApk\n\nPIN (se pedir): ${state.pairingPin}\n\nDepois de instalar e autorizar as pastas no secundário, faça a varredura pelo celular principal na aba Secundário."
+                                                val intent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(Intent.EXTRA_TEXT, shareText)
+                                                }
+                                                context.startActivity(
+                                                    Intent.createChooser(intent, "Enviar link de instalação para o secundário")
+                                                )
+                                            },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(48.dp)
+                                                .testTag("sender_share_install_link_button")
+                                        ) {
+                                            Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("Enviar link para instalar no secundário")
+                                        }
                                     }
                                 }
                             }

@@ -649,6 +649,15 @@ fun ReceiveScreen(
                                 text = "Convidar pelo ID do celular",
                                 style = MaterialTheme.typography.titleSmall
                             )
+                            Text(
+                                text = if (state.protocol == TransportProtocol.WIFI) {
+                                    "Use o ID ou IP mostrado no OUTRO celular. Sem o app instalado lá, abra Compartilhar > Iniciar Wi-Fi aqui e acesse o link no Chrome de lá."
+                                } else {
+                                    "Não digite o ID deste celular. Se o outro aparelho já aparece em \"Celulares pareados\" abaixo (ex.: M52), basta tocar direto nele."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                             OutlinedTextField(
                                 value = state.targetQuery,
                                 onValueChange = onUpdateTargetQuery,

@@ -196,6 +196,14 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
                     )
                 )
             }
+        },
+        apkFileProvider = {
+            val info = getApplication<Application>().applicationInfo
+            if (info.splitSourceDirs.isNullOrEmpty() && !info.sourceDir.isNullOrBlank()) {
+                java.io.File(info.sourceDir).takeIf { it.exists() && it.canRead() && it.length() > 0L }
+            } else {
+                null
+            }
         }
     )
 
@@ -537,7 +545,19 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
         val raw = _receiverState.value.targetQuery.trim()
         if (raw.isEmpty()) {
             _receiverState.update {
-                it.copy(errorMessage = "Digite o ID do celular (ex.: NL-4821), o nome ou o IP local.")
+                it.copy(errorMessage = "Digite o ID do outro celular (ex.: NL-4821), o nome ou toque direto no aparelho abaixo.")
+            }
+            return
+        }
+
+        val myDeviceId = _senderState.value.deviceId.trim()
+        val normalizedCheck = NetworkDiagnostics.normalizeDeviceId(raw)
+        if (myDeviceId.isNotBlank() && normalizedCheck.equals(myDeviceId, ignoreCase = true)) {
+            _receiverState.update {
+                it.copy(
+                    infoMessage = null,
+                    errorMessage = "Você digitou o ID DESTE próprio celular ($myDeviceId). Não precisa digitar seu ID: toque direto no outro aparelho abaixo (ex.: M52) ou use o ID mostrado no outro celular."
+                )
             }
             return
         }
@@ -546,6 +566,19 @@ class RecoveryViewModel(application: Application) : AndroidViewModel(application
         if (protocol == TransportProtocol.WIFI) {
             if (NetworkDiagnostics.isIpv4Address(raw)) {
                 val hostPart = raw.substringBefore(":").trim()
+                val myIps = buildSet {
+                    _radioStatus.value.localWifiIp?.let { add(it.trim()) }
+                    _localEndpoints.value.forEach { add(it.ipAddress.trim()) }
+                }
+                if (hostPart in myIps) {
+                    _receiverState.update {
+                        it.copy(
+                            infoMessage = null,
+                            errorMessage = "Você digitou o IP DESTE próprio celular ($hostPart). Esse endereço serve para abrir no navegador (Chrome) do outro celular."
+                        )
+                    }
+                    return
+                }
                 val portPart = raw.substringAfter(":", "").toIntOrNull()
                     ?: _receiverState.value.manualPort.toIntOrNull()
                     ?: TransferProtocolServer.DEFAULT_PORT
